@@ -8,7 +8,7 @@ import numpy as np
 import xarray as xr
 
 from fetcheo.downloaders import cmems_gobh
-from fetcheo.downloaders.cmems_gobh import CMEMSGlobalOceanBiogeochemistryDownloader
+from fetcheo.downloaders.cmems_gobh import CMEMSGlobalOceanBiogeochemistryHindcastDownloader
 
 
 TEST_POLYGON = {
@@ -49,7 +49,7 @@ def test_cmems_bgc_fetch_subsets_clips_and_reports_each_timestamp(tmp_path, monk
         return result
 
     monkeypatch.setattr(cmems_gobh.copernicusmarine, "subset", fake_subset)
-    downloader = CMEMSGlobalOceanBiogeochemistryDownloader(
+    downloader = CMEMSGlobalOceanBiogeochemistryHindcastDownloader(
         dataset_id="example-bgc-dataset",
         variables=["chl"],
         min_depth=0.0,
@@ -113,7 +113,7 @@ def test_cmems_bgc_fetch_subsets_clips_and_reports_each_timestamp(tmp_path, monk
 def test_cmems_bgc_fetch_handles_surface_variable_without_depth(tmp_path, monkeypatch):
     subset = tmp_path / "subset.nc"
     _write_subset(subset)
-    downloader = CMEMSGlobalOceanBiogeochemistryDownloader(
+    downloader = CMEMSGlobalOceanBiogeochemistryHindcastDownloader(
         dataset_id="example-bgc-dataset",
         frequency="monthly",
         variables=["spco2"],
@@ -140,7 +140,7 @@ def test_cmems_bgc_fetch_handles_surface_variable_without_depth(tmp_path, monkey
 def test_cmems_bgc_fetch_reports_missing_variable(tmp_path, monkeypatch):
     subset = tmp_path / "subset.nc"
     _write_subset(subset)
-    downloader = CMEMSGlobalOceanBiogeochemistryDownloader(
+    downloader = CMEMSGlobalOceanBiogeochemistryHindcastDownloader(
         dataset_id="example-bgc-dataset", variables=["not_present"]
     )
     monkeypatch.setattr(downloader, "_ensure_downloaded", lambda *args: subset)
@@ -159,20 +159,20 @@ def test_cmems_bgc_fetch_reports_missing_variable(tmp_path, monkeypatch):
 
 def test_cmems_bgc_requires_dataset_and_variables():
     with pytest.raises(ValueError, match="dataset_id"):
-        CMEMSGlobalOceanBiogeochemistryDownloader(dataset_id="", variables=["chl"])
+        CMEMSGlobalOceanBiogeochemistryHindcastDownloader(dataset_id="", variables=["chl"])
     with pytest.raises(ValueError, match="variables"):
-        CMEMSGlobalOceanBiogeochemistryDownloader(dataset_id="example-dataset", variables=[])
+        CMEMSGlobalOceanBiogeochemistryHindcastDownloader(dataset_id="example-dataset", variables=[])
     with pytest.raises(ValueError, match="frequency"):
-        CMEMSGlobalOceanBiogeochemistryDownloader(frequency="hourly")
+        CMEMSGlobalOceanBiogeochemistryHindcastDownloader(frequency="hourly")
 
 
 def test_cmems_bgc_defaults_to_frequency_variables():
-    daily = CMEMSGlobalOceanBiogeochemistryDownloader(frequency="daily")
+    daily = CMEMSGlobalOceanBiogeochemistryHindcastDownloader(frequency="daily")
     assert daily.dataset_id == "cmems_mod_glo_bgc_my_0.25deg_P1D-m"
     assert daily.variables == ["chl", "no3", "nppv", "o2", "po4", "si"]
     assert daily.BGC_VARIABLES["chl"] == "mass_concentration_of_chlorophyll_a_in_sea_water"
 
-    monthly = CMEMSGlobalOceanBiogeochemistryDownloader(frequency="monthly")
+    monthly = CMEMSGlobalOceanBiogeochemistryHindcastDownloader(frequency="monthly")
     assert monthly.dataset_id == "cmems_mod_glo_bgc_my_0.25deg_P1M-m"
     assert len(monthly.variables) == 10
     assert set(monthly.variables) == {
@@ -202,7 +202,7 @@ def test_cmems_bgc_integration_downloads_valid_geotiffs(tmp_path):
     output_dir = Path(tmp_path) / "cmems_bgc_output"
     cache_dir = Path(tmp_path) / "cmems_bgc_cache"
 
-    downloader = CMEMSGlobalOceanBiogeochemistryDownloader(
+    downloader = CMEMSGlobalOceanBiogeochemistryHindcastDownloader(
         variables=["chl", "no3"],
         frequency="daily",
     )
