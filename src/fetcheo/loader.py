@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 DOWNLOADER_DICT = {
     'cmems_gopr': 'fetcheo.downloaders.cmems_gopr.CMEMSGlobalOceanPhysicsReanalysisDownloader',
+    'cmems_gobh': 'fetcheo.downloaders.cmems_gobh.CMEMSGlobalOceanBiogeochemistryHindcastDownloader',
     'era5': 'fetcheo.downloaders.era5.ERA5Downloader',
     'dive_chla': 'fetcheo.downloaders.dive_chla.DIVEChlADownloader',
     'dive_pa': 'fetcheo.downloaders.dive_pa.DIVEPlanktonAbundanceDownloader',
