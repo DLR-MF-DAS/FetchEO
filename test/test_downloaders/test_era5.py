@@ -143,3 +143,46 @@ def test_era5_integration(tmp_path):
     # Clean up
     for f in tmp_path.iterdir():
         f.unlink()
+
+
+@patch("fetcheo.downloaders.era5.cdsapi.Client")
+def test_era5_daily_frequency_reports_each_day(mock_client, tmp_path, monkeypatch):
+    downloader = ERA5Downloader(variables_dict={"t2m": "2m_temperature"}, frequency="daily")
+
+    def fake_download(*_args, **_kwargs):
+        return xr.Dataset({"t2m": _dummy_da()})
+
+    def fake_save(_data, output_dir, basename):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path = output_dir / f"{basename}_t2m.tif"
+        path.write_bytes(b"test")
+        return {"t2m": path}
+
+    def fake_validate(output_dir, basename):
+        return {output_dir / f"{basename}_t2m.tif": True}
+
+    monkeypatch.setattr(downloader, "_download_single_file", fake_download)
+    monkeypatch.setattr(downloader, "_save_geotiff", fake_save)
+    monkeypatch.setattr(downloader, "_validate_geotiff", fake_validate)
+
+    reports = downloader.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=(datetime.datetime(2021, 1, 1), datetime.datetime(2021, 1, 3)),
+        output_dir=tmp_path,
+        cache_dir=tmp_path,
+        show_progress=False,
+    )
+
+    assert downloader.frequency == "daily"
+    assert len(reports) == 3
+    assert all(report.download_successful for report in reports)
+    assert [r.acquisition_time.date() for r in reports] == [
+        datetime.date(2021, 1, 1),
+        datetime.date(2021, 1, 2),
+        datetime.date(2021, 1, 3),
+    ]
+
+
+def test_era5_invalid_frequency_raises():
+    with pytest.raises(ValueError, match="frequency"):
+        ERA5Downloader(frequency="hourly")

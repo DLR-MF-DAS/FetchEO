@@ -6,7 +6,7 @@ import logging
 import datetime
 from tqdm import tqdm
 from pathlib import Path
-from typing import Union, List
+from typing import Optional, Union, List
 
 import cdsapi
 import rioxarray
@@ -30,18 +30,27 @@ class ERA5Downloader(BaseDownloader):
                                 "tp": "total_precipitation", 
                                 "swvl1": "volumetric_soil_water_layer_1"},
         engine: str = "netcdf4",
+        frequency: str = "monthly",
     ):
         # Initialize ERA5Downloader with specified parameters.
+        if frequency not in {"monthly", "daily"}:
+            raise ValueError("frequency must be either 'monthly' or 'daily'")
+
         self.engine = engine
         self.variables_dict = variables_dict
-        self.product_type = "monthly_averaged_reanalysis"
-        self.dataset = "reanalysis-era5-land-monthly-means"
+        self._frequency = frequency
+        if self._frequency == "monthly":
+            self.product_type = "monthly_averaged_reanalysis"
+            self.dataset = "reanalysis-era5-land-monthly-means"
+        else:
+            self.product_type = "reanalysis"
+            self.dataset = "reanalysis-era5-land"
         self.time_key = "time"
         self.client = cdsapi.Client()
 
     @property
     def frequency(self) -> str:
-        return "monthly"
+        return self._frequency
 
     def fetch(
         self,
@@ -55,31 +64,46 @@ class ERA5Downloader(BaseDownloader):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-        # Extract start and end year/month from time_frame
-        start_year, start_month = time_frame[0].year, time_frame[0].month
-        final_year, final_month = time_frame[1].year, time_frame[1].month
+        # Build list of (year, month, day) tuples to download.
+        # Day is None for monthly mode and an integer for daily mode.
+        if self._frequency == "monthly":
+            start_year, start_month = time_frame[0].year, time_frame[0].month
+            final_year, final_month = time_frame[1].year, time_frame[1].month
+            download_periods = []
+            for year in range(start_year, final_year + 1):
+                month_start = start_month if year == start_year else 1
+                month_end = final_month if year == final_year else 12
+                for month in range(month_start, month_end + 1):
+                    download_periods.append((year, month, None))
+        else:
+            start_date = time_frame[0].date()
+            end_date = time_frame[1].date()
+            total_days = (end_date - start_date).days
+            download_periods = []
+            for offset in range(total_days + 1):
+                current = start_date + datetime.timedelta(days=offset)
+                download_periods.append((current.year, current.month, current.day))
 
-        # Build list of (year, month) tuples to download
-        download_months = []
-        for year in range(start_year, final_year + 1):
-            month_start = start_month if year == start_year else 1
-            month_end = final_month if year == final_year else 12
-            for month in range(month_start, month_end + 1):
-                download_months.append((year, month))
-
-        # Loop over all month-years and download
+        # Loop over all periods and download
         download_report_list = []
-        iterator = tqdm(download_months, desc="ERA5", unit="month", disable=not show_progress)
-        for year, month in iterator:
-            basename = f"era5_{year}{month:02d}"
+        iterator = tqdm(
+            download_periods,
+            desc=f"ERA5 {self._frequency}",
+            unit="period",
+            disable=not show_progress,
+        )
+        for year, month, day in iterator:
+            basename = f"era5_{year}{month:02d}" if day is None else f"era5_{year}{month:02d}{day:02d}"
+            acquisition_time = datetime.datetime(year, month, 1) if day is None else datetime.datetime(year, month, day)
             try:
-                # Download and clip ERA5 data for current month-year
-                data = self._download_single_file(polygon, year, month)
+                # Download and clip ERA5 data for current period
+                data = self._download_single_file(polygon, year, month, day)
 
                 # Check for missing variables
                 missing_vars = [var for var in self.variables_dict.keys() if var not in data]
                 if missing_vars:
-                    logging.warning(f"Missing variables for {year}-{month:02d}: {missing_vars}")
+                    period_string = f"{year}-{month:02d}" if day is None else f"{year}-{month:02d}-{day:02d}"
+                    logging.warning(f"Missing variables for {period_string}: {missing_vars}")
                     
                 # Save to GeoTIFF and validate that the file loads
                 save_paths = self._save_geotiff(data, output_dir, basename)
@@ -98,7 +122,7 @@ class ERA5Downloader(BaseDownloader):
                     current_report = ItemDownloadReport(
                         data_source="era5",
                         variable_name=var,
-                        acquisition_time=datetime.datetime(year, month, 1),
+                        acquisition_time=acquisition_time,
                         polygon=polygon,
                         bbox=self._extract_bbox(polygon),
                         path=path,
@@ -109,14 +133,15 @@ class ERA5Downloader(BaseDownloader):
                     download_report_list.append(current_report)
 
             except Exception as e:
-                logging.error(f"Error downloading ERA5 for {year}-{month:02d}: {e}")
+                period_string = f"{year}-{month:02d}" if day is None else f"{year}-{month:02d}-{day:02d}"
+                logging.error(f"Error downloading ERA5 for {period_string}: {e}")
                 # Create failed download reports for all variables
                 for var in self.variables_dict.keys():
                     fail_path = output_dir / f"{basename}_{var}.tif"
                     current_report = ItemDownloadReport(
                         data_source="era5",
                         variable_name=var,
-                        acquisition_time=datetime.datetime(year, month, 1),
+                        acquisition_time=acquisition_time,
                         polygon=polygon,
                         bbox=self._extract_bbox(polygon),
                         path=fail_path,
@@ -127,14 +152,18 @@ class ERA5Downloader(BaseDownloader):
                     download_report_list.append(current_report)
         return download_report_list
 
-    def _target_path(self, year: int, month: int) -> Path:
-        return self.cache_dir / f"ERA5_{year}{month:02d}.nc"
+    def _target_path(self, year: int, month: int, day: Optional[int] = None) -> Path:
+        if day is None:
+            return self.cache_dir / f"ERA5_{year}{month:02d}.nc"
+        return self.cache_dir / f"ERA5_{year}{month:02d}{day:02d}.nc"
 
-    def _tmp_path(self, year: int, month: int) -> Path:
-        return self.cache_dir / f"_tmp_ERA5_{year}{month:02d}"
+    def _tmp_path(self, year: int, month: int, day: Optional[int] = None) -> Path:
+        if day is None:
+            return self.cache_dir / f"_tmp_ERA5_{year}{month:02d}"
+        return self.cache_dir / f"_tmp_ERA5_{year}{month:02d}{day:02d}"
 
-    def _ensure_downloaded(self, polygon: dict, year: int, month: int) -> Path:
-        target = self._target_path(year, month)
+    def _ensure_downloaded(self, polygon: dict, year: int, month: int, day: Optional[int] = None) -> Path:
+        target = self._target_path(year, month, day)
         if target.exists() and target.stat().st_size > 0:
             return target
 
@@ -145,15 +174,22 @@ class ERA5Downloader(BaseDownloader):
         cds_vars = list(self.variables_dict.values())
         request = {
             "format": "netcdf",
-            "product_type": self.product_type,
             "variable": cds_vars,
             "year": f"{year:04d}",
             "month": f"{month:02d}",
-            "time": "00:00",
             "area": area,
         }
+        if self._frequency == "monthly":
+            request["product_type"] = self.product_type
+            request["time"] = "00:00"
+        else:
+            if day is None:
+                raise ValueError("day must be provided for daily frequency")
+            # Use hourly ERA5-Land slices and aggregate to one daily raster per variable.
+            request["day"] = f"{day:02d}"
+            request["time"] = [f"{hour:02d}:00" for hour in range(24)]
 
-        tmp_path = self._tmp_path(year, month)
+        tmp_path = self._tmp_path(year, month, day)
         self.client.retrieve(
             self.dataset,
             request,
@@ -185,8 +221,8 @@ class ERA5Downloader(BaseDownloader):
                 f"First 200 bytes: {first_bytes}"
             )
 
-    def _download_single_file(self, polygon: dict, year: int, month: int) -> xr.Dataset:
-        nc_path = self._ensure_downloaded(polygon, year, month)
+    def _download_single_file(self, polygon: dict, year: int, month: int, day: Optional[int] = None) -> xr.Dataset:
+        nc_path = self._ensure_downloaded(polygon, year, month, day)
         ds = xr.open_dataset(nc_path, engine=self.engine)
 
         # Optionally rename variables if needed
@@ -197,6 +233,10 @@ class ERA5Downloader(BaseDownloader):
         # Optionally fix time dimension
         if "valid_time" in ds.dims and self.time_key == "time":
             ds = ds.rename({"valid_time": "time"})
+
+        # Convert hourly data to daily mean in daily mode.
+        if self._frequency == "daily" and "time" in ds.dims and ds.sizes.get("time", 0) > 1:
+            ds = ds.resample(time="1D").mean(keep_attrs=True)
 
         # Find spatial coordinate names
         lat_name = [c for c in ds.coords if c.lower().startswith("lat")][0]
