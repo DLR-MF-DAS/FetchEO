@@ -25,6 +25,7 @@ DOWNLOADER_DICT = {
     'modis_ndvi': 'fetcheo.downloaders.modis_ndvi.MODISNDVIDownloader',
     'sen3_openeo': 'fetcheo.downloaders.sen3_openeo.Sen3WaterOpenEODownloader',
     'sen3_eodag': 'fetcheo.downloaders.sen3_eodag.Sentinel3SynergyDownloader',
+    'acoustic_survey': 'fetcheo.downloaders.apn_acoustic_survey.APNAcousticSurveyDownloader',
     # Add more as needed
 }
 
