@@ -207,3 +207,73 @@ def test_era5_land_daily_frequency_reports_each_day(mock_client, tmp_path, monke
 def test_era5_land_invalid_frequency_raises():
     with pytest.raises(ValueError, match="frequency"):
         ERA5LandDownloader(frequency="hourly")
+
+
+@patch("fetcheo.downloaders.era5_land.cdsapi.Client")
+def test_era5_land_cache_key_isolates_requests_and_sum_preserves_nan(mock_client, tmp_path):
+    """Verify request-keyed cache reuse/isolation and min_count=1 preserving NaN on daily sum."""
+    import pandas as pd
+    import rasterio
+
+    times = pd.date_range("2021-01-01 00:00", periods=24, freq="h")
+    lats = np.array([33.0, 32.5, 32.0], dtype=np.float32)
+    lons = np.array([-124.0, -123.5, -123.0], dtype=np.float32)
+
+    def fake_retrieve(_dataset, _request, target_path):
+        tp_vals = np.full((24, 3, 3), 0.005, dtype=np.float32)
+        tp_vals[:, 0, 0] = np.nan  # ocean-masked pixel across all 24 hours
+        ds = xr.Dataset(
+            {"tp": (("valid_time", "latitude", "longitude"), tp_vals)},
+            coords={"valid_time": times, "latitude": lats, "longitude": lons},
+        )
+        ds.to_netcdf(target_path)
+
+    mock_client.return_value.retrieve.side_effect = fake_retrieve
+
+    downloader = ERA5LandDownloader(
+        variables_dict={"tp": "total_precipitation"},
+        frequency="daily",
+        daily_aggregation={"tp": "sum"},
+    )
+    cache_dir = tmp_path / "cache"
+    time_frame = (datetime.datetime(2021, 1, 1), datetime.datetime(2021, 1, 1))
+
+    first = downloader.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=time_frame,
+        output_dir=tmp_path / "out1",
+        cache_dir=cache_dir,
+        show_progress=False,
+    )
+    assert len(first) == 1 and first[0].download_successful
+    assert mock_client.return_value.retrieve.call_count == 1
+    with rasterio.open(first[0].path) as src:
+        data = src.read(1)
+        assert np.isnan(data[0, 0])
+        np.testing.assert_allclose(data[1, 1], 0.12, rtol=1e-5)
+
+    # Identical request hits cache
+    downloader.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=time_frame,
+        output_dir=tmp_path / "out2",
+        cache_dir=cache_dir,
+        show_progress=False,
+    )
+    assert mock_client.return_value.retrieve.call_count == 1
+
+    # Different variables request gets its own cache key
+    other = ERA5LandDownloader(
+        variables_dict={"tp": "total_precipitation", "t2m": "2m_temperature"},
+        frequency="daily",
+        daily_aggregation={"tp": "sum"},
+    )
+    other.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=time_frame,
+        output_dir=tmp_path / "out3",
+        cache_dir=cache_dir,
+        show_progress=False,
+    )
+    assert mock_client.return_value.retrieve.call_count == 2
+    assert len(list(cache_dir.glob("ERA5_LAND_20210101_*.nc"))) == 2
