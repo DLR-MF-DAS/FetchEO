@@ -541,12 +541,15 @@ class APNAcousticSurveyDownloader(BaseDownloader):
         )
         # GDAL's all_touched rasterization can omit cells on exact grid-aligned
         # polygon boundaries even when they contain an included observation.
+        df_lons = df["longitude_dd"].to_numpy()
+        df_lats = df["latitude_dd"].to_numpy()
+        df_inside = intersects_xy(geometry, df_lons, df_lats)
         cols = np.clip(
-            np.floor((raw_df["longitude_dd"].to_numpy() - west) / self.resolution_deg).astype(np.int64),
+            np.floor((df_lons[df_inside] - west) / self.resolution_deg).astype(np.int64),
             0, width - 1,
         )
         rows = np.clip(
-            np.floor((north - raw_df["latitude_dd"].to_numpy()) / self.resolution_deg).astype(np.int64),
+            np.floor((north - df_lats[df_inside]) / self.resolution_deg).astype(np.int64),
             0, height - 1,
         )
         outside_polygon[rows, cols] = False
