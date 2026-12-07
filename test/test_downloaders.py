@@ -12,7 +12,8 @@ from fetcheo.downloaders._downloader import ItemDownloadReport
 
 
 downloader_classes = [
-    ("fetcheo.downloaders.era5", "ERA5Downloader", "monthly"),
+    ("fetcheo.downloaders.era5_land", "ERA5LandDownloader", "monthly"),
+    ("fetcheo.downloaders.era5_single_levels", "ERA5SingleLevelsDownloader", "monthly"),
     ("fetcheo.downloaders.modis_ndvi", "MODISNDVIDownloader", "monthly"),
     ("fetcheo.downloaders.spei", "SPEIDownloader", "monthly"),
     ("fetcheo.downloaders.esacci_landcover", "ESACCILandCoverDownloader", "yearly"),
