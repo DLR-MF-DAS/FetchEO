@@ -383,13 +383,19 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
     def _resample_daily(self, ds: xr.Dataset) -> xr.Dataset:
         if isinstance(self.daily_aggregation, str):
             resampler = ds.resample(time="1D")
-            return getattr(resampler, self.daily_aggregation)(keep_attrs=True)
+            kwargs = {"keep_attrs": True}
+            if self.daily_aggregation == "sum":
+                kwargs["min_count"] = 1
+            return getattr(resampler, self.daily_aggregation)(**kwargs)
 
         aggregated_vars = {}
         for var in ds.data_vars:
             agg = self.daily_aggregation.get(var, "mean")
             resampler = ds[var].resample(time="1D")
-            aggregated_vars[var] = getattr(resampler, agg)(keep_attrs=True)
+            kwargs = {"keep_attrs": True}
+            if agg == "sum":
+                kwargs["min_count"] = 1
+            aggregated_vars[var] = getattr(resampler, agg)(**kwargs)
         return xr.Dataset(aggregated_vars, attrs=ds.attrs)
 
     def _download_single_file(
