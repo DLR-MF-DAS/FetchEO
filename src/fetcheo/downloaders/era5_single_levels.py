@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import json
 import logging
 import os
 import tempfile
@@ -335,9 +337,6 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
         month: int,
         day: Optional[int] = None,
     ) -> Path:
-        import hashlib
-        import json
-
         request = self._build_cds_request(polygon, year, month, day)
         identity = json.dumps(
             {"dataset": self.dataset, "request": request},
