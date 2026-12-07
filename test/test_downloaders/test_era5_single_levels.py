@@ -152,7 +152,9 @@ def test_era5_single_levels_merges_multi_nc_zip_and_resamples_daily(mock_client,
     assert all(r.download_successful for r in reports)
     assert all(r.data_source == "era5_single_levels" for r in reports)
     assert {r.variable_name for r in reports} == {"sst", "tp"}
-    assert (cache_dir / "ERA5_SINGLE_LEVELS_20240514.nc").is_file()
+    cached_nc_files = list(cache_dir.glob("ERA5_SINGLE_LEVELS_20240514_*.nc"))
+    assert len(cached_nc_files) == 1
+    assert cached_nc_files[0].is_file()
 
     sst_report = next(r for r in reports if r.variable_name == "sst")
     tp_report = next(r for r in reports if r.variable_name == "tp")
@@ -257,6 +259,69 @@ def test_era5_single_levels_reports_missing_variable_and_download_errors(mock_cl
     assert by_var["sst"].download_successful is True
     assert by_var["u10"].download_successful is False
     assert "missing" in by_var["u10"].error.lower()
+
+
+@patch("fetcheo.downloaders.era5_single_levels.cdsapi.Client")
+def test_era5_single_levels_cache_key_isolates_requests_and_sum_preserves_nan(mock_client, tmp_path):
+    """Verify request-keyed cache reuse/isolation and min_count=1 preserving all-NaN pixels on sum."""
+    times = pd.date_range("2024-05-14 00:00", periods=24, freq="h")
+
+    def fake_retrieve(_dataset, _request, target_path):
+        tp_vals = np.full((24, 5, 7), 0.002, dtype=np.float32)
+        tp_vals[:, 0, 0] = np.nan  # masked pixel across all 24 hours
+        _write_era5_nc(Path(target_path), {"tp": tp_vals}, times)
+
+    mock_client.return_value.retrieve.side_effect = fake_retrieve
+
+    downloader = ERA5SingleLevelsDownloader(
+        variables_dict={"tp": "total_precipitation"},
+        frequency="daily",
+        daily_aggregation="sum",
+    )
+    cache_dir = tmp_path / "cache"
+    time_frame = (datetime.datetime(2024, 5, 14), datetime.datetime(2024, 5, 14))
+
+    first = downloader.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=time_frame,
+        output_dir=tmp_path / "out1",
+        cache_dir=cache_dir,
+        show_progress=False,
+    )
+    assert len(first) == 1 and first[0].download_successful
+    assert mock_client.return_value.retrieve.call_count == 1
+
+    with rasterio.open(first[0].path) as src:
+        data = src.read(1)
+        assert np.isnan(data[0, 0])
+        np.testing.assert_allclose(data[1, 1], 0.048, rtol=1e-5)
+
+    # Identical request reuses the cached NetCDF file without calling CDS again.
+    second = downloader.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=time_frame,
+        output_dir=tmp_path / "out2",
+        cache_dir=cache_dir,
+        show_progress=False,
+    )
+    assert len(second) == 1 and second[0].download_successful
+    assert mock_client.return_value.retrieve.call_count == 1
+
+    # Different polygon produces a different request key and triggers a new CDS fetch.
+    shifted_polygon = {
+        "type": "Polygon",
+        "coordinates": [[[16.25, 69.5], [17.5, 69.5], [17.5, 70.5], [16.25, 70.5], [16.25, 69.5]]],
+    }
+    third = downloader.fetch(
+        polygon=shifted_polygon,
+        time_frame=time_frame,
+        output_dir=tmp_path / "out3",
+        cache_dir=cache_dir,
+        show_progress=False,
+    )
+    assert len(third) == 1 and third[0].download_successful
+    assert mock_client.return_value.retrieve.call_count == 2
+    assert len(list(cache_dir.glob("ERA5_SINGLE_LEVELS_20240514_*.nc"))) == 2
 
 
 def test_era5_single_levels_integration(tmp_path):
