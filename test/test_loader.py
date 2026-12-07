@@ -28,10 +28,12 @@ def test_loader_instantiates_downloaders():
             return []
     loader = FetchEOLoader({}, {})
     loader.downloaders = {
-        'era5': DummyDownloader(),
+        'era5_land': DummyDownloader(),
+        'era5_single_levels': DummyDownloader(),
         'modis_ndvi': DummyDownloader(),
     }
-    assert 'era5' in loader.downloaders
+    assert 'era5_land' in loader.downloaders
+    assert 'era5_single_levels' in loader.downloaders
     assert 'modis_ndvi' in loader.downloaders
     assert 'sen3_openeo' not in loader.downloaders
 
@@ -60,7 +62,7 @@ def test_loader_fetch_calls_downloaders(mock_upsert, mock_locid, mock_init_table
             return [DummyReport()]
     loader = FetchEOLoader({}, {})
     loader.downloaders = {
-        'era5': DummyDownloader(),
+        'era5_land': DummyDownloader(),
         'modis_ndvi': DummyDownloader(),
     }
     polygon = TEST_POLYGON
