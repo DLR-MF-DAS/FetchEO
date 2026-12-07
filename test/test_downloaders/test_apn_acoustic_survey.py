@@ -354,6 +354,36 @@ def test_polygon_mask_preserves_boundary_pixels_and_masks_holes(tmp_path: Path, 
         assert data[src.index(1.5, 1.5)] == -9999
 
 
+def test_collapsed_echogram_midpoint_on_grid_boundary_is_not_masked(tmp_path: Path):
+    """Two regions on a grid-aligned polygon edge whose collapsed midpoint lands in a third boundary cell."""
+    csv_path = _write_sample_csv(
+        tmp_path / "acoustics.csv",
+        "region_name,datetime_UTC,latitude_dd,longitude_dd,acoustic_biomass_m2nmi2\n"
+        "E1_reg1,2024-05-14T12:00:00Z,4.0,3.0,10\n"
+        "E1_reg2,2024-05-14T12:00:00Z,6.0,3.0,15\n",
+    )
+    polygon = {
+        "type": "Polygon",
+        "coordinates": [[[0, 0], [8, 0], [8, 3], [3, 3], [3, 8], [0, 8], [0, 0]]],
+    }
+    downloader = APNAcousticSurveyDownloader(
+        local_csv_path=csv_path,
+        variables=["acoustic_biomass_m2nmi2"],
+        resolution_deg=0.5,
+    )
+    reports = downloader.fetch(
+        polygon=polygon,
+        time_frame=(datetime.datetime(2024, 5, 14), datetime.datetime(2024, 5, 15)),
+        output_dir=tmp_path / "output",
+        show_progress=False,
+    )
+    assert len(reports) == 1
+    with rasterio.open(reports[0].path) as src:
+        data = src.read(1)
+        # Collapsed echogram midpoint is (lat=5.0, lon=3.0) with summed biomass = 25.0
+        assert data[src.index(3.0, 5.0)] == pytest.approx(25.0)
+
+
 def test_fetch_returns_empty_when_no_matching_rows(tmp_path: Path):
     csv_path = _write_sample_csv(tmp_path / "acoustics.csv")
     downloader = APNAcousticSurveyDownloader(local_csv_path=csv_path)
