@@ -335,12 +335,23 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
         month: int,
         day: Optional[int] = None,
     ) -> Path:
+        import hashlib
+        import json
+
+        request = self._build_cds_request(polygon, year, month, day)
+        identity = json.dumps(
+            {"dataset": self.dataset, "request": request},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        request_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
         target = self._target_path(year, month, day)
+        target = target.with_name(f"{target.stem}_{request_key}{target.suffix}")
         if target.exists() and target.stat().st_size > 0:
             return target
 
-        request = self._build_cds_request(polygon, year, month, day)
         tmp_path = self._tmp_path(year, month, day)
+        tmp_path = tmp_path.with_name(f"{tmp_path.name}_{request_key}")
         self.client.retrieve(
             self.dataset,
             request,
