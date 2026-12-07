@@ -266,6 +266,94 @@ def test_fetch_reuses_cache_with_depth_metadata_and_invalidates_on_config_change
     assert third[0].path != first[0].path
 
 
+def test_polygon_filters_observations_and_distinguishes_cache(tmp_path: Path):
+    csv_path = _write_sample_csv(
+        tmp_path / "acoustics.csv",
+        """datetime_UTC,latitude_dd,longitude_dd,acoustic_biomass_m2nmi2,layer_depth_min_m,layer_depth_max_m
+2024-05-14T12:00:00Z,0.25,0.25,10,1,2
+2024-05-14T12:00:00Z,4,4,100,10,20
+2024-05-14T12:00:00Z,1.5,1.5,1000,100,200
+2024-05-14T12:00:00Z,5,3,20,3,4
+""",
+    )
+    polygon = {
+        "type": "Polygon",
+        "coordinates": [
+            [[0, 0], [8, 0], [8, 3], [3, 3], [3, 8], [0, 8], [0, 0]],
+            [[0.5, 0.5], [2.5, 0.5], [2.5, 2.5], [0.5, 2.5], [0.5, 0.5]],
+        ],
+    }
+    rectangle = {
+        "type": "Polygon",
+        "coordinates": [[[0, 0], [8, 0], [8, 8], [0, 8], [0, 0]]],
+    }
+    downloader = APNAcousticSurveyDownloader(
+        local_csv_path=csv_path,
+        variables=["acoustic_biomass_m2nmi2"],
+        resolution_deg=0.5,
+    )
+    kwargs = {
+        "time_frame": (datetime.datetime(2024, 5, 14), datetime.datetime(2024, 5, 15)),
+        "output_dir": tmp_path / "output",
+        "show_progress": False,
+    }
+    report = downloader.fetch(polygon=polygon, **kwargs)[0]
+    assert report.metadata["observation_count"] == 2
+    assert report.metadata["layer_depth_min_m"] == 1
+    assert report.metadata["layer_depth_max_m"] == 4
+    with rasterio.open(report.path) as src:
+        data = src.read(1)
+        assert data[src.index(0.25, 0.25)] == 10
+        assert data[src.index(3, 5)] == 20
+        assert np.isnan(data[src.index(4, 4)])
+        assert np.isnan(data[src.index(1.5, 1.5)])
+
+    other = downloader.fetch(polygon=rectangle, **kwargs)[0]
+    assert other.path != report.path
+    assert other.metadata["observation_count"] == 4
+    assert downloader.fetch(polygon=polygon, **kwargs)[0].metadata["cached"] is True
+
+
+def test_polygon_mask_preserves_boundary_pixels_and_masks_holes(tmp_path: Path, monkeypatch):
+    csv_path = _write_sample_csv(
+        tmp_path / "acoustics.csv",
+        "datetime_UTC,latitude_dd,longitude_dd,acoustic_biomass_m2nmi2\n"
+        "2024-05-14T12:00:00Z,0.25,0.25,10\n"
+        "2024-05-14T12:00:00Z,5,3,20\n",
+    )
+    polygon = {
+        "type": "Polygon",
+        "coordinates": [
+            [[0, 0], [8, 0], [8, 3], [3, 3], [3, 8], [0, 8], [0, 0]],
+            [[0.5, 0.5], [2.5, 0.5], [2.5, 2.5], [0.5, 2.5], [0.5, 0.5]],
+        ],
+    }
+    downloader = APNAcousticSurveyDownloader(
+        local_csv_path=csv_path,
+        variables=["acoustic_biomass_m2nmi2"],
+        resolution_deg=0.5,
+        fill_value=-9999,
+    )
+    monkeypatch.setattr(
+        downloader, "_rasterize_variable",
+        lambda group, variable, west, north, width, height: (
+            np.ones((height, width), dtype=np.float32), 1
+        ),
+    )
+    report = downloader.fetch(
+        polygon=polygon,
+        time_frame=(datetime.datetime(2024, 5, 14), datetime.datetime(2024, 5, 15)),
+        output_dir=tmp_path / "output",
+        show_progress=False,
+    )[0]
+    with rasterio.open(report.path) as src:
+        data = src.read(1)
+        assert data[src.index(0.25, 0.25)] == 1
+        assert data[src.index(3, 5)] == 1
+        assert data[src.index(4, 4)] == -9999
+        assert data[src.index(1.5, 1.5)] == -9999
+
+
 def test_fetch_returns_empty_when_no_matching_rows(tmp_path: Path):
     csv_path = _write_sample_csv(tmp_path / "acoustics.csv")
     downloader = APNAcousticSurveyDownloader(local_csv_path=csv_path)

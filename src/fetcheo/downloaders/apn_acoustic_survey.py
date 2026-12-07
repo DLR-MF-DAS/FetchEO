@@ -10,7 +10,11 @@ from typing import Any, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 import rasterio
+from rasterio.features import geometry_mask
 from rasterio.transform import from_bounds
+from shapely import intersects_xy
+from shapely.geometry import shape
+from shapely.geometry.base import BaseGeometry
 from tqdm import tqdm
 
 from fetcheo.downloaders._downloader import BaseDownloader, ItemDownloadReport
@@ -43,6 +47,8 @@ class APNAcousticSurveyDownloader(BaseDownloader):
          - Aggregated using `aggregation` (default `"mean"`, linear-domain mean
            for `_dB` variables).
 
+    Observations on the polygon boundary are included. Pixels outside the
+    polygon are masked, retaining touched pixels and pixels with observations.
     Unobserved pixels default to `NaN` (with `nodata=np.nan` and `deflate`
     compression) so missing survey coverage is not confused with zero abundance.
     Layer depth summary statistics (`layer_depth_min_m`, `layer_depth_max_m`,
@@ -219,10 +225,11 @@ class APNAcousticSurveyDownloader(BaseDownloader):
             "layer_depth_mean_m": depth_mean,
         }
 
-    def _build_cache_key(self, grid_bbox: list[float]) -> str:
+    def _build_cache_key(self, grid_bbox: list[float], geometry: BaseGeometry) -> str:
         hasher = hashlib.sha256()
         fill_token = "nan" if np.isnan(self.fill_value) else f"{self.fill_value:.8f}"
         parts = [
+            f"geometry={geometry.wkb_hex}",
             f"bbox={grid_bbox[0]:.8f},{grid_bbox[1]:.8f},{grid_bbox[2]:.8f},{grid_bbox[3]:.8f}",
             f"res={self.resolution_deg:.8f}",
             f"temp={self.temporal_resolution}",
@@ -244,6 +251,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
         self,
         csv_path: Path,
         bbox: list[float],
+        geometry: BaseGeometry,
         time_frame: tuple[datetime.datetime, datetime.datetime],
     ) -> pd.DataFrame:
         df = pd.read_csv(csv_path, na_values=["NA", "NaN", ""])
@@ -287,7 +295,13 @@ class APNAcousticSurveyDownloader(BaseDownloader):
             & (df["latitude_dd"] >= ymin)
             & (df["latitude_dd"] <= ymax)
         )
-        return df.loc[mask].copy()
+        df = df.loc[mask]
+        inside = intersects_xy(
+            geometry,
+            df["longitude_dd"].to_numpy(),
+            df["latitude_dd"].to_numpy(),
+        )
+        return df.loc[inside].copy()
 
     def _collapse_echogram_regions(self, df: pd.DataFrame) -> pd.DataFrame:
         """
@@ -486,8 +500,9 @@ class APNAcousticSurveyDownloader(BaseDownloader):
             ]
 
         try:
+            geometry = shape(polygon)
             raw_df = self._load_and_filter_csv(
-                self.local_csv_path, bbox=bbox, time_frame=time_frame
+                self.local_csv_path, bbox=bbox, geometry=geometry, time_frame=time_frame
             )
             df = (
                 self._collapse_echogram_regions(raw_df)
@@ -521,7 +536,21 @@ class APNAcousticSurveyDownloader(BaseDownloader):
         north = float(ymin + height * self.resolution_deg)
         grid_bbox = [west, south, east, north]
         transform = from_bounds(west, south, east, north, width, height)
-        cache_key = self._build_cache_key(grid_bbox)
+        outside_polygon = geometry_mask(
+            [polygon], out_shape=(height, width), transform=transform, all_touched=True
+        )
+        # GDAL's all_touched rasterization can omit cells on exact grid-aligned
+        # polygon boundaries even when they contain an included observation.
+        cols = np.clip(
+            np.floor((raw_df["longitude_dd"].to_numpy() - west) / self.resolution_deg).astype(np.int64),
+            0, width - 1,
+        )
+        rows = np.clip(
+            np.floor((north - raw_df["latitude_dd"].to_numpy()) / self.resolution_deg).astype(np.int64),
+            0, height - 1,
+        )
+        outside_polygon[rows, cols] = False
+        cache_key = self._build_cache_key(grid_bbox, geometry)
 
         reports: List[ItemDownloadReport] = []
         pbar = tqdm(
@@ -576,6 +605,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
                         )
                         if n_obs == 0:
                             continue
+                        grid[outside_polygon] = self.fill_value
 
                         profile: dict[str, Any] = {
                             "driver": "GTiff",
