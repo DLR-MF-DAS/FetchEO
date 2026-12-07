@@ -49,8 +49,8 @@ def test_constructor_validation():
 
 
 def test_registered_in_downloader_dict():
-    assert "acoustic_survey" in DOWNLOADER_DICT
-    assert DOWNLOADER_DICT["acoustic_survey"].endswith("APNAcousticSurveyDownloader")
+    assert "apn_acoustic_survey" in DOWNLOADER_DICT
+    assert DOWNLOADER_DICT["apn_acoustic_survey"].endswith("APNAcousticSurveyDownloader")
 
 
 def test_fetch_two_step_echogram_aggregation_nan_fill_and_depth_metadata(tmp_path: Path):
