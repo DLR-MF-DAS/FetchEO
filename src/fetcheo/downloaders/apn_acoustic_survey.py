@@ -553,7 +553,14 @@ class APNAcousticSurveyDownloader(BaseDownloader):
             0, height - 1,
         )
         outside_polygon[rows, cols] = False
-        cache_key = self._build_cache_key(grid_bbox, geometry)
+        cache_identity = "|".join(
+            [
+                self._build_cache_key(grid_bbox, geometry),
+                self._to_utc_timestamp(time_frame[0]).isoformat(),
+                self._to_utc_timestamp(time_frame[1]).isoformat(),
+            ]
+        )
+        cache_key = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()[:16]
 
         reports: List[ItemDownloadReport] = []
         pbar = tqdm(
