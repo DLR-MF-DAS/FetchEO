@@ -1,10 +1,13 @@
 import datetime
+import logging
 import os
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
 import pytest
+import rasterio
 import xarray as xr
 
 from fetcheo.downloaders._downloader import ItemDownloadReport
@@ -15,6 +18,7 @@ from fetcheo.loader import DOWNLOADER_DICT
 TEST_START_DATE = datetime.datetime(2021, 1, 1)
 TEST_END_DATE = datetime.datetime(2021, 1, 31)
 
+# California bounding box
 TEST_POLYGON = {
     "type": "Polygon",
     "coordinates": [
@@ -50,8 +54,8 @@ def _dummy_da():
     return da
 
 
-def _dummy_era5_land_ds():
-    """Dummy ERA5-Land Dataset with default variables."""
+def _dummy_era5_ds():
+    """Dummy ERA5-Land-like Dataset with monthly default variables."""
     da = _dummy_da()
     return xr.Dataset({"t2m": da, "ssrd": da, "tp": da, "swvl1": da})
 
@@ -63,7 +67,7 @@ def test_era5_land_registered_in_downloader_dict():
 
 @patch("fetcheo.downloaders.era5_land.cdsapi.Client")
 def test_era5_land_core(mock_client, tmp_path):
-    """Test ERA5LandDownloader: download (mocked), _save_geotiff, _validate_geotiff."""
+    """Test ERA5LandDownloader monthly defaults, _save_geotiff, and _validate_geotiff."""
     instance = mock_client.return_value
     instance.retrieve.return_value = None
 
@@ -102,7 +106,7 @@ def test_era5_land_core(mock_client, tmp_path):
         assert downloader.frequency == "monthly"
         assert downloader.dataset == "reanalysis-era5-land-monthly-means"
 
-    da = _dummy_era5_land_ds()
+    da = _dummy_era5_ds()
     save_paths = downloader._save_geotiff(
         data=da,
         output_dir=tmp_path,
@@ -119,111 +123,57 @@ def test_era5_land_core(mock_client, tmp_path):
 
 
 @patch("fetcheo.downloaders.era5_land.cdsapi.Client")
-def test_era5_land_request_structure(mock_client):
-    monthly = ERA5LandDownloader(variables_dict={"t2m": "2m_temperature"}, frequency="monthly")
-    monthly_req = monthly._build_cds_request(TEST_POLYGON, 2021, 1)
-    assert monthly.dataset == "reanalysis-era5-land-monthly-means"
-    assert monthly_req["product_type"] == "monthly_averaged_reanalysis"
-    assert monthly_req["data_format"] == "netcdf"
-    assert monthly_req["time"] == "00:00"
-    assert "day" not in monthly_req
+def test_era5_land_daily_excludes_accumulated_variables_and_logs(mock_client, caplog):
+    with caplog.at_level(logging.INFO, logger="fetcheo.downloaders.era5_land"):
+        default_daily = ERA5LandDownloader(frequency="daily")
+    assert default_daily.dataset == "derived-era5-land-daily-statistics"
+    assert set(default_daily.variables_dict.keys()) == {"t2m", "swvl1"}
+    assert "excludes accumulated variables" in caplog.text
 
-    daily = ERA5LandDownloader(variables_dict={"t2m": "2m_temperature"}, frequency="daily")
-    daily_req = daily._build_cds_request(TEST_POLYGON, 2021, 1, 15)
-    assert daily.dataset == "reanalysis-era5-land"
-    assert "product_type" not in daily_req
-    assert daily_req["day"] == "15"
-    assert len(daily_req["time"]) == 24
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="fetcheo.downloaders.era5_land"):
+        filtered = ERA5LandDownloader(
+            variables_dict={
+                "t2m": "2m_temperature",
+                "tp": "total_precipitation",
+                "ssrd": "surface_solar_radiation_downwards",
+            },
+            frequency="daily",
+            daily_statistic="max",
+        )
+    assert filtered.variables_dict == {"t2m": "2m_temperature"}
+    assert filtered.daily_statistic == "daily_maximum"
+    assert "tp" in caplog.text and "ssrd" in caplog.text
 
-
-def test_era5_land_integration(tmp_path):
-    """
-    Integration test for ERA5LandDownloader: actually downloads a small ERA5-Land file from CDS.
-    Only runs if RUN_INTEGRATION=1 is set in the environment.
-    """
-    if os.environ.get("RUN_INTEGRATION") != "1":
-        pytest.skip("Set RUN_INTEGRATION=1 to run this test (requires CDS credentials and internet).")
-
-    variables_dict = {"t2m": "2m_temperature"}
-    downloader = ERA5LandDownloader(variables_dict=variables_dict)
-    report = downloader.fetch(
-        polygon=TEST_POLYGON,
-        time_frame=(TEST_START_DATE, TEST_END_DATE),
-        output_dir=tmp_path,
-        cache_dir=tmp_path,
-        show_progress=False,
-    )
-    assert isinstance(report, list)
-    expected_months = (
-        (TEST_END_DATE.year - TEST_START_DATE.year) * 12
-        + (TEST_END_DATE.month - TEST_START_DATE.month)
-        + 1
-    )
-    assert len(report) == expected_months
-    for item in report:
-        assert item.download_successful, f"Download failed: {item.error}"
-        assert Path(item.path).exists(), f"GeoTIFF not found: {item.path}"
+    with pytest.raises(ValueError, match="No supported variables"):
+        ERA5LandDownloader(
+            variables_dict={"tp": "total_precipitation"},
+            frequency="daily",
+        )
 
 
 @patch("fetcheo.downloaders.era5_land.cdsapi.Client")
-def test_era5_land_daily_frequency_reports_each_day(mock_client, tmp_path, monkeypatch):
-    downloader = ERA5LandDownloader(variables_dict={"t2m": "2m_temperature"}, frequency="daily")
-
-    def fake_download(*_args, **_kwargs):
-        return xr.Dataset({"t2m": _dummy_da()})
-
-    def fake_save(_data, output_dir, basename):
-        output_dir.mkdir(parents=True, exist_ok=True)
-        path = output_dir / f"{basename}_t2m.tif"
-        path.write_bytes(b"test")
-        return {"t2m": path}
-
-    def fake_validate(output_dir, basename):
-        return {output_dir / f"{basename}_t2m.tif": True}
-
-    monkeypatch.setattr(downloader, "_download_single_file", fake_download)
-    monkeypatch.setattr(downloader, "_save_geotiff", fake_save)
-    monkeypatch.setattr(downloader, "_validate_geotiff", fake_validate)
-
-    reports = downloader.fetch(
-        polygon=TEST_POLYGON,
-        time_frame=(datetime.datetime(2021, 1, 1), datetime.datetime(2021, 1, 3)),
-        output_dir=tmp_path,
-        cache_dir=tmp_path,
-        show_progress=False,
-    )
-
-    assert downloader.frequency == "daily"
-    assert len(reports) == 3
-    assert all(report.download_successful for report in reports)
-    assert all(report.data_source == "era5_land" for report in reports)
-    assert [r.acquisition_time.date() for r in reports] == [
-        datetime.date(2021, 1, 1),
-        datetime.date(2021, 1, 2),
-        datetime.date(2021, 1, 3),
-    ]
-
-
-def test_era5_land_invalid_frequency_raises():
-    with pytest.raises(ValueError, match="frequency"):
-        ERA5LandDownloader(frequency="hourly")
-
-
-@patch("fetcheo.downloaders.era5_land.cdsapi.Client")
-def test_era5_land_cache_key_isolates_requests_and_sum_preserves_nan(mock_client, tmp_path):
-    """Verify request-keyed cache reuse/isolation and min_count=1 preserving NaN on daily sum."""
-    import pandas as pd
-    import rasterio
-
-    times = pd.date_range("2021-01-01 00:00", periods=24, freq="h")
+def test_era5_land_daily_statistics_batches_month_and_exports_each_day(mock_client, tmp_path):
+    times = pd.date_range("2021-01-01", periods=3, freq="D")
     lats = np.array([33.0, 32.5, 32.0], dtype=np.float32)
     lons = np.array([-124.0, -123.5, -123.0], dtype=np.float32)
+    vals = np.stack([
+        np.full((3, 3), 280.0, dtype=np.float32),
+        np.full((3, 3), 281.0, dtype=np.float32),
+        np.full((3, 3), 282.0, dtype=np.float32),
+    ])
+    seen_requests = []
 
-    def fake_retrieve(_dataset, _request, target_path):
-        tp_vals = np.full((24, 3, 3), 0.005, dtype=np.float32)
-        tp_vals[:, 0, 0] = np.nan  # ocean-masked pixel across all 24 hours
+    def fake_retrieve(dataset, request, target_path):
+        assert dataset == "derived-era5-land-daily-statistics"
+        assert request["daily_statistic"] == "daily_mean"
+        assert request["day"] == ["01", "02", "03"]
+        assert request["frequency"] == "1_hourly"
+        assert request["time_zone"] == "utc+00:00"
+        assert "product_type" not in request
+        seen_requests.append(request)
         ds = xr.Dataset(
-            {"tp": (("valid_time", "latitude", "longitude"), tp_vals)},
+            {"t2m": (("valid_time", "latitude", "longitude"), vals)},
             coords={"valid_time": times, "latitude": lats, "longitude": lons},
         )
         ds.to_netcdf(target_path)
@@ -231,49 +181,78 @@ def test_era5_land_cache_key_isolates_requests_and_sum_preserves_nan(mock_client
     mock_client.return_value.retrieve.side_effect = fake_retrieve
 
     downloader = ERA5LandDownloader(
-        variables_dict={"tp": "total_precipitation"},
+        variables_dict={"t2m": "2m_temperature"},
         frequency="daily",
-        daily_aggregation={"tp": "sum"},
     )
-    cache_dir = tmp_path / "cache"
-    time_frame = (datetime.datetime(2021, 1, 1), datetime.datetime(2021, 1, 1))
-
-    first = downloader.fetch(
+    reports = downloader.fetch(
         polygon=TEST_POLYGON,
-        time_frame=time_frame,
-        output_dir=tmp_path / "out1",
-        cache_dir=cache_dir,
+        time_frame=(datetime.datetime(2021, 1, 1), datetime.datetime(2021, 1, 3)),
+        output_dir=tmp_path / "output",
+        cache_dir=tmp_path / "cache",
         show_progress=False,
     )
-    assert len(first) == 1 and first[0].download_successful
-    assert mock_client.return_value.retrieve.call_count == 1
-    with rasterio.open(first[0].path) as src:
-        data = src.read(1)
-        assert np.isnan(data[0, 0])
-        np.testing.assert_allclose(data[1, 1], 0.12, rtol=1e-5)
 
-    # Identical request hits cache
-    downloader.fetch(
+    assert len(seen_requests) == 1
+    assert len(reports) == 3
+    assert all(r.download_successful for r in reports)
+    assert [r.acquisition_time.date() for r in reports] == [
+        datetime.date(2021, 1, 1),
+        datetime.date(2021, 1, 2),
+        datetime.date(2021, 1, 3),
+    ]
+    for idx, report in enumerate(reports):
+        with rasterio.open(report.path) as src:
+            np.testing.assert_allclose(src.read(1), 280.0 + idx, rtol=1e-5)
+
+
+def test_era5_land_invalid_options_raise():
+    with pytest.raises(ValueError, match="frequency"):
+        ERA5LandDownloader(frequency="hourly")
+    with pytest.raises(ValueError, match="daily_statistic"):
+        ERA5LandDownloader(frequency="daily", daily_statistic="sum")
+
+
+def test_era5_land_integration(tmp_path):
+    """
+    Integration test for ERA5LandDownloader monthly mode: downloads 1 month from CDS.
+    Only runs if RUN_INTEGRATION=1 is set in the environment.
+    """
+    if os.environ.get("RUN_INTEGRATION") != "1":
+        pytest.skip("Set RUN_INTEGRATION=1 to run this test (requires CDS credentials and internet).")
+
+    downloader = ERA5LandDownloader(variables_dict={"t2m": "2m_temperature"})
+    report = downloader.fetch(
         polygon=TEST_POLYGON,
-        time_frame=time_frame,
-        output_dir=tmp_path / "out2",
-        cache_dir=cache_dir,
+        time_frame=(TEST_START_DATE, TEST_END_DATE),
+        output_dir=tmp_path / "output",
+        cache_dir=tmp_path / "cache",
         show_progress=False,
     )
-    assert mock_client.return_value.retrieve.call_count == 1
+    assert len(report) == 1
+    assert report[0].download_successful, f"Download failed: {report[0].error}"
+    assert Path(report[0].path).exists()
 
-    # Different variables request gets its own cache key
-    other = ERA5LandDownloader(
-        variables_dict={"tp": "total_precipitation", "t2m": "2m_temperature"},
+
+def test_era5_land_daily_integration(tmp_path):
+    """
+    Integration test for ERA5LandDownloader daily mode (`derived-era5-land-daily-statistics`):
+    downloads 2 days from CDS.
+    Only runs if RUN_INTEGRATION=1 is set in the environment.
+    """
+    if os.environ.get("RUN_INTEGRATION") != "1":
+        pytest.skip("Set RUN_INTEGRATION=1 to run this test (requires CDS credentials and internet).")
+
+    downloader = ERA5LandDownloader(
+        variables_dict={"t2m": "2m_temperature"},
         frequency="daily",
-        daily_aggregation={"tp": "sum"},
     )
-    other.fetch(
+    reports = downloader.fetch(
         polygon=TEST_POLYGON,
-        time_frame=time_frame,
-        output_dir=tmp_path / "out3",
-        cache_dir=cache_dir,
+        time_frame=(datetime.datetime(2021, 1, 1), datetime.datetime(2021, 1, 2)),
+        output_dir=tmp_path / "output",
+        cache_dir=tmp_path / "cache",
         show_progress=False,
     )
-    assert mock_client.return_value.retrieve.call_count == 2
-    assert len(list(cache_dir.glob("ERA5_LAND_20210101_*.nc"))) == 2
+    assert len(reports) == 2
+    assert all(r.download_successful for r in reports), [r.error for r in reports]
+    assert all(Path(r.path).exists() for r in reports)
