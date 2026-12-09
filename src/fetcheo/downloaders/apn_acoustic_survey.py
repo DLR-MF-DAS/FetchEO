@@ -589,6 +589,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
                                     "resolution_deg": self.resolution_deg,
                                     "aggregation": self.aggregation,
                                     "aggregate_echogram_regions": self.aggregate_echogram_regions,
+                                    "observation_count": int(group[variable].notna().sum()),
                                     **depth_meta,
                                 },
                             )
