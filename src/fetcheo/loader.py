@@ -183,6 +183,12 @@ class FetchEOLoader:
                             downloader_cache_dir,
                             name,
                         )
+                    elif downloader_output_dir.resolve().is_relative_to(downloader_cache_dir.resolve()):
+                        logger.warning(
+                            "Keeping cache directory %s because it contains output directory %s.",
+                            downloader_cache_dir,
+                            downloader_output_dir,
+                        )
                     else:
                         shutil.rmtree(downloader_cache_dir)
                         logger.info("Cleared cache directory: %s", downloader_cache_dir)
