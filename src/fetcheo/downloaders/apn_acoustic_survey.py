@@ -280,7 +280,9 @@ class APNAcousticSurveyDownloader(BaseDownloader):
             flag_values = pd.to_numeric(df["flag"], errors="coerce")
             df = df[flag_values.isin(self.valid_flags)]
 
-        if self.surveys is not None and "survey" in df.columns:
+        if self.surveys is not None:
+            if "survey" not in df.columns:
+                raise ValueError("CSV must contain a 'survey' column when surveys filtering is requested.")
             df = df[df["survey"].isin(self.surveys)]
 
         start_ts = self._to_utc_timestamp(time_frame[0])
