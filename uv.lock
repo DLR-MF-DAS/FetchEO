@@ -530,7 +530,7 @@ wheels = [
 
 [[package]]
 name = "fetcheo"
-version = "0.0.7"
+version = "0.0.10"
 source = { editable = "." }
 dependencies = [
     { name = "cdsapi" },
