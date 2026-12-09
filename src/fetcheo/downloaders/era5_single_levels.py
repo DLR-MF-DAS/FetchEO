@@ -8,9 +8,10 @@ import os
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Sequence, Union
 
 import cdsapi
+import pandas as pd
 import rioxarray  # noqa: F401
 import xarray as xr
 from rasterio.crs import CRS
@@ -29,8 +30,9 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
 
     Datasets:
       - Monthly (`frequency="monthly"`): `reanalysis-era5-single-levels-monthly-means`
-      - Daily (`frequency="daily"`): `reanalysis-era5-single-levels` (hourly slices
-        aggregated daily)
+      - Daily (`frequency="daily"`): `derived-era5-single-levels-daily-statistics`
+        (post-processed daily statistics requested per month rather than
+        downloading 24 hourly slices per day)
 
     Covers both land and ocean globally at 0.25° resolution, making it suitable
     for marine and atmospheric variables such as sea surface temperature, 10 m
@@ -46,7 +48,17 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
         "u10": "10m_u_component_of_wind",
         "v10": "10m_v_component_of_wind",
     }
-    SUPPORTED_DAILY_AGGREGATIONS = {"mean", "sum", "min", "max"}
+    DAILY_STATISTIC_MAP: Dict[str, str] = {
+        "mean": "daily_mean",
+        "sum": "daily_sum",
+        "min": "daily_minimum",
+        "max": "daily_maximum",
+        "daily_mean": "daily_mean",
+        "daily_sum": "daily_sum",
+        "daily_minimum": "daily_minimum",
+        "daily_maximum": "daily_maximum",
+    }
+    SUPPORTED_SUBDAILY_FREQUENCIES = {"1_hourly", "3_hourly", "6_hourly"}
     _frequency: str = "monthly"
 
     def __init__(
@@ -56,6 +68,8 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
         frequency: str = "monthly",
         product_type: Optional[str] = None,
         daily_aggregation: Union[str, Dict[str, str]] = "mean",
+        time_zone: str = "utc+00:00",
+        subdaily_frequency: str = "1_hourly",
     ):
         """
         Args:
@@ -63,19 +77,31 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
                 API variable names (e.g. `"sea_surface_temperature"`).
             engine: xarray backend engine for reading NetCDF files.
             frequency: Temporal frequency to fetch: `"monthly"` or `"daily"`.
-                In `"daily"` mode, hourly slices are downloaded and aggregated
-                to one daily GeoTIFF per variable.
             product_type: Optional override for the CDS `product_type` field.
                 Defaults to `"monthly_averaged_reanalysis"` in monthly mode and
                 `"reanalysis"` in daily mode.
-            daily_aggregation: Aggregation used when collapsing hourly data to
-                daily rasters (`"mean"`, `"sum"`, `"min"`, or `"max"`). May be
+            daily_aggregation: Statistic requested from
+                `derived-era5-single-levels-daily-statistics` in daily mode.
+                Accepts `"mean"`/`"daily_mean"`, `"sum"`/`"daily_sum"`,
+                `"min"`/`"daily_minimum"`, or `"max"`/`"daily_maximum"`. May be
                 a single string applied to all variables, or a per-variable
-                dict (unlisted variables default to `"mean"`).
+                dict (unlisted variables default to `"daily_mean"`). Note that
+                CDS restricts `"daily_sum"` to accumulated variables such as
+                `total_precipitation` and `surface_solar_radiation_downwards`.
+            time_zone: Time zone offset passed to CDS daily statistics
+                (default `"utc+00:00"`).
+            subdaily_frequency: Sub-daily sampling frequency used by CDS when
+                computing daily statistics (`"1_hourly"`, `"3_hourly"`, or
+                `"6_hourly"`). Defaults to `"1_hourly"`.
         """
         super().__init__()
         if frequency not in {"monthly", "daily"}:
             raise ValueError("frequency must be either 'monthly' or 'daily'")
+        if subdaily_frequency not in self.SUPPORTED_SUBDAILY_FREQUENCIES:
+            raise ValueError(
+                f"Unsupported subdaily_frequency '{subdaily_frequency}'. "
+                f"Expected one of {sorted(self.SUPPORTED_SUBDAILY_FREQUENCIES)}."
+            )
 
         self._validate_daily_aggregation(daily_aggregation)
 
@@ -88,6 +114,8 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
 
         self._frequency = frequency
         self.daily_aggregation = daily_aggregation
+        self.time_zone = time_zone
+        self.subdaily_frequency = subdaily_frequency
         if self._frequency == "monthly":
             self.product_type = (
                 product_type if product_type is not None else "monthly_averaged_reanalysis"
@@ -95,33 +123,45 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
             self.dataset = "reanalysis-era5-single-levels-monthly-means"
         else:
             self.product_type = product_type if product_type is not None else "reanalysis"
-            self.dataset = "reanalysis-era5-single-levels"
+            self.dataset = "derived-era5-single-levels-daily-statistics"
         self.time_key = "time"
         self.client = cdsapi.Client()
 
     @classmethod
     def _validate_daily_aggregation(cls, daily_aggregation: Union[str, Dict[str, str]]) -> None:
         if isinstance(daily_aggregation, str):
-            if daily_aggregation not in cls.SUPPORTED_DAILY_AGGREGATIONS:
+            if daily_aggregation not in cls.DAILY_STATISTIC_MAP:
                 raise ValueError(
                     f"Unsupported daily_aggregation '{daily_aggregation}'. "
-                    f"Expected one of {sorted(cls.SUPPORTED_DAILY_AGGREGATIONS)}."
+                    f"Expected one of {sorted(cls.DAILY_STATISTIC_MAP)}."
                 )
         elif isinstance(daily_aggregation, dict):
             invalid = [
                 (var, agg)
                 for var, agg in daily_aggregation.items()
-                if agg not in cls.SUPPORTED_DAILY_AGGREGATIONS
+                if agg not in cls.DAILY_STATISTIC_MAP
             ]
             if invalid:
                 raise ValueError(
                     f"Unsupported daily_aggregation entries: {invalid}. "
-                    f"Expected values from {sorted(cls.SUPPORTED_DAILY_AGGREGATIONS)}."
+                    f"Expected values from {sorted(cls.DAILY_STATISTIC_MAP)}."
                 )
         else:
             raise ValueError(
                 "daily_aggregation must be a string or a dict mapping variables to aggregations."
             )
+
+    def _variables_by_daily_statistic(self) -> Dict[str, Dict[str, str]]:
+        """Group `variables_dict` entries by their canonical CDS `daily_statistic`."""
+        grouped: Dict[str, Dict[str, str]] = {}
+        for short_name, cds_name in self.variables_dict.items():
+            if isinstance(self.daily_aggregation, str):
+                stat = self.DAILY_STATISTIC_MAP[self.daily_aggregation]
+            else:
+                raw_agg = self.daily_aggregation.get(short_name, "mean")
+                stat = self.DAILY_STATISTIC_MAP[raw_agg]
+            grouped.setdefault(stat, {})[short_name] = cds_name
+        return grouped
 
     @property
     def frequency(self) -> str:
@@ -141,152 +181,337 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
         )
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-        # Build list of (year, month, day) tuples to download.
-        # Day is None for monthly mode and an integer for daily mode.
         if self._frequency == "monthly":
-            start_year, start_month = time_frame[0].year, time_frame[0].month
-            final_year, final_month = time_frame[1].year, time_frame[1].month
-            download_periods = []
-            for year in range(start_year, final_year + 1):
-                month_start = start_month if year == start_year else 1
-                month_end = final_month if year == final_year else 12
-                for month in range(month_start, month_end + 1):
-                    download_periods.append((year, month, None))
-        else:
-            start_date = time_frame[0].date()
-            end_date = time_frame[1].date()
-            total_days = (end_date - start_date).days
-            download_periods = []
-            for offset in range(total_days + 1):
-                current = start_date + datetime.timedelta(days=offset)
-                download_periods.append((current.year, current.month, current.day))
+            return self._fetch_monthly(polygon, time_frame, output_dir, show_progress)
+        return self._fetch_daily(polygon, time_frame, output_dir, show_progress)
+
+    def _fetch_monthly(
+        self,
+        polygon: dict,
+        time_frame: tuple[datetime.datetime, datetime.datetime],
+        output_dir: Path,
+        show_progress: bool,
+    ) -> list[ItemDownloadReport]:
+        start_year, start_month = time_frame[0].year, time_frame[0].month
+        final_year, final_month = time_frame[1].year, time_frame[1].month
+        download_periods = []
+        for year in range(start_year, final_year + 1):
+            month_start = start_month if year == start_year else 1
+            month_end = final_month if year == final_year else 12
+            for month in range(month_start, month_end + 1):
+                download_periods.append((year, month))
 
         download_report_list: List[ItemDownloadReport] = []
         iterator = tqdm(
             download_periods,
-            desc=f"ERA5 Single Levels {self._frequency}",
-            unit="period",
+            desc="ERA5 Single Levels monthly",
+            unit="month",
             disable=not show_progress,
         )
-        for year, month, day in iterator:
-            basename = (
-                f"era5_single_levels_{year}{month:02d}"
-                if day is None
-                else f"era5_single_levels_{year}{month:02d}{day:02d}"
-            )
-            acquisition_time = (
-                datetime.datetime(year, month, 1)
-                if day is None
-                else datetime.datetime(year, month, day)
-            )
-            period_string = (
-                f"{year}-{month:02d}" if day is None else f"{year}-{month:02d}-{day:02d}"
-            )
+        for year, month in iterator:
+            basename = f"era5_single_levels_{year}{month:02d}"
+            acquisition_time = datetime.datetime(year, month, 1)
+            period_string = f"{year}-{month:02d}"
             try:
-                data = self._download_single_file(polygon, year, month, day)
-
-                missing_vars = [var for var in self.variables_dict.keys() if var not in data]
-                if missing_vars:
-                    logger.warning(
-                        "Missing ERA5 Single Levels variables for %s: %s",
-                        period_string,
-                        missing_vars,
+                data = self._download_single_file(polygon, year, month)
+                download_report_list.extend(
+                    self._export_period(
+                        data=data,
+                        polygon=polygon,
+                        output_dir=output_dir,
+                        basename=basename,
+                        acquisition_time=acquisition_time,
+                        period_string=period_string,
                     )
-
-                save_paths = self._save_geotiff(data, output_dir, basename)
-                validate_paths = self._validate_geotiff(output_dir, basename)
-
-                for var in self.variables_dict.keys():
-                    path = save_paths.get(var, output_dir / f"{basename}_{var}.tif")
-                    valid = validate_paths.get(path, False)
-                    error = None
-                    if var in missing_vars:
-                        valid = False
-                        error = f"Variable '{var}' missing in downloaded file."
-                    elif not valid:
-                        error = "Validation failed"
-                    download_report_list.append(
-                        ItemDownloadReport(
-                            data_source=self.DATA_SOURCE,
-                            variable_name=var,
-                            acquisition_time=acquisition_time,
-                            polygon=polygon,
-                            bbox=self._extract_bbox(polygon),
-                            path=path,
-                            download_successful=valid,
-                            error=error,
-                            metadata=None,
-                        )
-                    )
-
+                )
             except Exception as exc:
                 logger.error(
                     "Error downloading ERA5 Single Levels for %s: %s", period_string, exc
                 )
-                for var in self.variables_dict.keys():
-                    fail_path = output_dir / f"{basename}_{var}.tif"
-                    download_report_list.append(
-                        ItemDownloadReport(
-                            data_source=self.DATA_SOURCE,
-                            variable_name=var,
-                            acquisition_time=acquisition_time,
-                            polygon=polygon,
-                            bbox=self._extract_bbox(polygon),
-                            path=fail_path,
-                            download_successful=False,
-                            error=str(exc),
-                            metadata=None,
-                        )
+                download_report_list.extend(
+                    self._build_failed_reports(
+                        polygon=polygon,
+                        output_dir=output_dir,
+                        basename=basename,
+                        acquisition_time=acquisition_time,
+                        error=str(exc),
                     )
+                )
         return download_report_list
 
-    def _target_path(self, year: int, month: int, day: Optional[int] = None) -> Path:
-        if day is None:
-            return self.cache_dir / f"ERA5_SINGLE_LEVELS_{year}{month:02d}.nc"
-        return self.cache_dir / f"ERA5_SINGLE_LEVELS_{year}{month:02d}{day:02d}.nc"
+    def _fetch_daily(
+        self,
+        polygon: dict,
+        time_frame: tuple[datetime.datetime, datetime.datetime],
+        output_dir: Path,
+        show_progress: bool,
+    ) -> list[ItemDownloadReport]:
+        start_date = time_frame[0].date()
+        end_date = time_frame[1].date()
+        total_days = (end_date - start_date).days
 
-    def _tmp_path(self, year: int, month: int, day: Optional[int] = None) -> Path:
-        if day is None:
-            return self.cache_dir / f"_tmp_ERA5_SINGLE_LEVELS_{year}{month:02d}"
-        return self.cache_dir / f"_tmp_ERA5_SINGLE_LEVELS_{year}{month:02d}{day:02d}"
+        # Group requested dates by (year, month) so CDS fetches one compact daily-statistics
+        # bundle per month (per distinct daily_statistic) instead of 1 request per day.
+        days_by_month: Dict[tuple[int, int], List[int]] = {}
+        for offset in range(total_days + 1):
+            current = start_date + datetime.timedelta(days=offset)
+            days_by_month.setdefault((current.year, current.month), []).append(current.day)
+
+        stat_groups = self._variables_by_daily_statistic()
+        download_report_list: List[ItemDownloadReport] = []
+        iterator = tqdm(
+            days_by_month.items(),
+            desc="ERA5 Single Levels daily",
+            unit="month",
+            disable=not show_progress,
+        )
+
+        for (year, month), days in iterator:
+            month_datasets: List[xr.Dataset] = []
+            group_errors: Dict[str, str] = {}
+
+            for daily_stat, stat_vars in stat_groups.items():
+                try:
+                    ds_part = self._download_single_file(
+                        polygon=polygon,
+                        year=year,
+                        month=month,
+                        days=days,
+                        variables_subset=stat_vars,
+                        daily_statistic=daily_stat,
+                    )
+                    month_datasets.append(ds_part)
+                except Exception as exc:
+                    logger.error(
+                        "Error downloading ERA5 Single Levels (%s) for %04d-%02d: %s",
+                        daily_stat,
+                        year,
+                        month,
+                        exc,
+                    )
+                    for var in stat_vars:
+                        group_errors[var] = str(exc)
+
+            merged_month = (
+                xr.merge(month_datasets, compat="override")
+                if len(month_datasets) > 1
+                else (month_datasets[0] if month_datasets else None)
+            )
+            available_dates: Dict[datetime.date, int] = {}
+            if merged_month is not None and "time" in merged_month.coords:
+                time_vals = pd.to_datetime(merged_month["time"].values)
+                if getattr(time_vals, "ndim", 0) == 0:
+                    available_dates[time_vals.date()] = 0
+                else:
+                    for idx, ts in enumerate(time_vals):
+                        available_dates[ts.date()] = idx
+
+            for day in days:
+                target_date = datetime.date(year, month, day)
+                acquisition_time = datetime.datetime(year, month, day)
+                basename = f"era5_single_levels_{year}{month:02d}{day:02d}"
+                period_string = f"{year}-{month:02d}-{day:02d}"
+
+                if merged_month is None:
+                    for var in self.variables_dict.keys():
+                        download_report_list.append(
+                            ItemDownloadReport(
+                                data_source=self.DATA_SOURCE,
+                                variable_name=var,
+                                acquisition_time=acquisition_time,
+                                polygon=polygon,
+                                bbox=self._extract_bbox(polygon),
+                                path=output_dir / f"{basename}_{var}.tif",
+                                download_successful=False,
+                                error=group_errors.get(var, "Download failed"),
+                                metadata=None,
+                            )
+                        )
+                    continue
+
+                if "time" in merged_month.dims:
+                    if target_date not in available_dates:
+                        download_report_list.extend(
+                            self._build_failed_reports(
+                                polygon=polygon,
+                                output_dir=output_dir,
+                                basename=basename,
+                                acquisition_time=acquisition_time,
+                                error=f"Date {period_string} missing in downloaded daily statistics file.",
+                            )
+                        )
+                        continue
+                    day_ds = merged_month.isel(time=[available_dates[target_date]])
+                else:
+                    day_ds = merged_month
+
+                download_report_list.extend(
+                    self._export_period(
+                        data=day_ds,
+                        polygon=polygon,
+                        output_dir=output_dir,
+                        basename=basename,
+                        acquisition_time=acquisition_time,
+                        period_string=period_string,
+                        var_errors=group_errors,
+                    )
+                )
+
+        return download_report_list
+
+    def _export_period(
+        self,
+        data: xr.Dataset,
+        polygon: dict,
+        output_dir: Path,
+        basename: str,
+        acquisition_time: datetime.datetime,
+        period_string: str,
+        var_errors: Optional[Dict[str, str]] = None,
+    ) -> list[ItemDownloadReport]:
+        var_errors = var_errors or {}
+        missing_vars = [
+            var for var in self.variables_dict.keys()
+            if var not in data and var not in var_errors
+        ]
+        if missing_vars:
+            logger.warning(
+                "Missing ERA5 Single Levels variables for %s: %s",
+                period_string,
+                missing_vars,
+            )
+
+        save_paths = self._save_geotiff(data, output_dir, basename)
+        validate_paths = self._validate_geotiff(output_dir, basename)
+
+        reports: List[ItemDownloadReport] = []
+        for var in self.variables_dict.keys():
+            path = save_paths.get(var, output_dir / f"{basename}_{var}.tif")
+            if var in var_errors:
+                valid = False
+                error: Optional[str] = var_errors[var]
+            elif var in missing_vars:
+                valid = False
+                error = f"Variable '{var}' missing in downloaded file."
+            else:
+                valid = validate_paths.get(path, False)
+                error = None if valid else "Validation failed"
+
+            reports.append(
+                ItemDownloadReport(
+                    data_source=self.DATA_SOURCE,
+                    variable_name=var,
+                    acquisition_time=acquisition_time,
+                    polygon=polygon,
+                    bbox=self._extract_bbox(polygon),
+                    path=path,
+                    download_successful=valid,
+                    error=error,
+                    metadata=None,
+                )
+            )
+        return reports
+
+    def _build_failed_reports(
+        self,
+        polygon: dict,
+        output_dir: Path,
+        basename: str,
+        acquisition_time: datetime.datetime,
+        error: str,
+    ) -> list[ItemDownloadReport]:
+        bbox = self._extract_bbox(polygon)
+        return [
+            ItemDownloadReport(
+                data_source=self.DATA_SOURCE,
+                variable_name=var,
+                acquisition_time=acquisition_time,
+                polygon=polygon,
+                bbox=bbox,
+                path=output_dir / f"{basename}_{var}.tif",
+                download_successful=False,
+                error=error,
+                metadata=None,
+            )
+            for var in self.variables_dict.keys()
+        ]
+
+    def _target_path(
+        self,
+        year: int,
+        month: int,
+        days: Optional[Sequence[int]] = None,
+    ) -> Path:
+        if days is not None and len(days) == 1:
+            return self.cache_dir / f"ERA5_SINGLE_LEVELS_{year}{month:02d}{days[0]:02d}.nc"
+        return self.cache_dir / f"ERA5_SINGLE_LEVELS_{year}{month:02d}.nc"
+
+    def _tmp_path(
+        self,
+        year: int,
+        month: int,
+        days: Optional[Sequence[int]] = None,
+    ) -> Path:
+        if days is not None and len(days) == 1:
+            return self.cache_dir / f"_tmp_ERA5_SINGLE_LEVELS_{year}{month:02d}{days[0]:02d}"
+        return self.cache_dir / f"_tmp_ERA5_SINGLE_LEVELS_{year}{month:02d}"
 
     def _build_cds_request(
         self,
         polygon: dict,
         year: int,
         month: int,
-        day: Optional[int] = None,
+        days: Optional[Sequence[int]] = None,
+        variables_subset: Optional[Dict[str, str]] = None,
+        daily_statistic: Optional[str] = None,
     ) -> dict:
         geom = shape(polygon)
         minx, miny, maxx, maxy = geom.bounds
         area = [maxy, minx, miny, maxx]
+        active_vars = variables_subset if variables_subset is not None else self.variables_dict
 
-        request: dict = {
-            "data_format": "netcdf",
-            "download_format": "unarchived",
+        if self._frequency == "monthly":
+            return {
+                "data_format": "netcdf",
+                "download_format": "unarchived",
+                "product_type": self.product_type,
+                "variable": list(active_vars.values()),
+                "year": f"{year:04d}",
+                "month": f"{month:02d}",
+                "time": "00:00",
+                "area": area,
+            }
+
+        if not days:
+            raise ValueError("days must be provided for daily frequency")
+
+        if daily_statistic is None:
+            if isinstance(self.daily_aggregation, str):
+                daily_statistic = self.DAILY_STATISTIC_MAP[self.daily_aggregation]
+            else:
+                daily_statistic = "daily_mean"
+        else:
+            daily_statistic = self.DAILY_STATISTIC_MAP.get(daily_statistic, daily_statistic)
+
+        return {
             "product_type": self.product_type,
-            "variable": list(self.variables_dict.values()),
+            "variable": list(active_vars.values()),
             "year": f"{year:04d}",
-            "month": f"{month:02d}",
+            "month": [f"{month:02d}"],
+            "day": [f"{int(d):02d}" for d in days],
+            "daily_statistic": daily_statistic,
+            "time_zone": self.time_zone,
+            "frequency": self.subdaily_frequency,
             "area": area,
         }
-        if self._frequency == "monthly":
-            request["time"] = "00:00"
-        else:
-            if day is None:
-                raise ValueError("day must be provided for daily frequency")
-            request["day"] = f"{day:02d}"
-            request["time"] = [f"{hour:02d}:00" for hour in range(24)]
-        return request
 
     def _extract_zip_to_netcdf(self, zip_path: Path, target: Path) -> Path:
         """
         Extract NetCDF file(s) from a CDS ZIP archive into `target`.
 
-        CDS splits NetCDF downloads into multiple files (e.g. `stepType-instant.nc`
-        and `stepType-accum.nc`) when instantaneous and accumulated variables are
-        requested together; when multiple `.nc` files are present, they are merged
-        into a single cached NetCDF file.
+        CDS may split NetCDF downloads into multiple files (e.g. `stepType-instant.nc`
+        and `stepType-accum.nc`); when multiple `.nc` files are present, they are
+        merged into a single cached NetCDF file.
         """
         with tempfile.TemporaryDirectory(dir=self.cache_dir) as extract_dir:
             extract_root = Path(extract_dir)
@@ -335,21 +560,30 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
         polygon: dict,
         year: int,
         month: int,
-        day: Optional[int] = None,
+        days: Optional[Sequence[int]] = None,
+        variables_subset: Optional[Dict[str, str]] = None,
+        daily_statistic: Optional[str] = None,
     ) -> Path:
-        request = self._build_cds_request(polygon, year, month, day)
+        request = self._build_cds_request(
+            polygon=polygon,
+            year=year,
+            month=month,
+            days=days,
+            variables_subset=variables_subset,
+            daily_statistic=daily_statistic,
+        )
         identity = json.dumps(
             {"dataset": self.dataset, "request": request},
             sort_keys=True,
             separators=(",", ":"),
         )
         request_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-        target = self._target_path(year, month, day)
+        target = self._target_path(year, month, days)
         target = target.with_name(f"{target.stem}_{request_key}{target.suffix}")
         if target.exists() and target.stat().st_size > 0:
             return target
 
-        tmp_path = self._tmp_path(year, month, day)
+        tmp_path = self._tmp_path(year, month, days)
         tmp_path = tmp_path.with_name(f"{tmp_path.name}_{request_key}")
         self.client.retrieve(
             self.dataset,
@@ -379,37 +613,29 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
             f"First 200 bytes: {first_bytes}"
         )
 
-    def _resample_daily(self, ds: xr.Dataset) -> xr.Dataset:
-        if isinstance(self.daily_aggregation, str):
-            resampler = ds.resample(time="1D")
-            kwargs = {"keep_attrs": True}
-            if self.daily_aggregation == "sum":
-                kwargs["min_count"] = 1
-            return getattr(resampler, self.daily_aggregation)(**kwargs)
-
-        aggregated_vars = {}
-        for var in ds.data_vars:
-            agg = self.daily_aggregation.get(var, "mean")
-            resampler = ds[var].resample(time="1D")
-            kwargs = {"keep_attrs": True}
-            if agg == "sum":
-                kwargs["min_count"] = 1
-            aggregated_vars[var] = getattr(resampler, agg)(**kwargs)
-        return xr.Dataset(aggregated_vars, attrs=ds.attrs)
-
     def _download_single_file(
         self,
         polygon: dict,
         year: int,
         month: int,
-        day: Optional[int] = None,
+        days: Optional[Sequence[int]] = None,
+        variables_subset: Optional[Dict[str, str]] = None,
+        daily_statistic: Optional[str] = None,
     ) -> xr.Dataset:
-        nc_path = self._ensure_downloaded(polygon, year, month, day)
+        nc_path = self._ensure_downloaded(
+            polygon=polygon,
+            year=year,
+            month=month,
+            days=days,
+            variables_subset=variables_subset,
+            daily_statistic=daily_statistic,
+        )
         with xr.open_dataset(nc_path, engine=self.engine) as raw_ds:
             ds = raw_ds.load()
 
-        if self.variables_dict:
-            rename_map = {v: k for k, v in self.variables_dict.items() if v in ds.data_vars}
+        active_vars = variables_subset if variables_subset is not None else self.variables_dict
+        if active_vars:
+            rename_map = {v: k for k, v in active_vars.items() if v in ds.data_vars}
             if rename_map:
                 ds = ds.rename(rename_map)
 
@@ -421,9 +647,6 @@ class ERA5SingleLevelsDownloader(BaseDownloader):
             for idx in range(1, ds.sizes["expver"]):
                 combined = combined.combine_first(ds.isel(expver=idx, drop=True))
             ds = combined
-
-        if self._frequency == "daily" and "time" in ds.dims and ds.sizes.get("time", 0) > 1:
-            ds = self._resample_daily(ds)
 
         lat_name = [c for c in ds.coords if c.lower().startswith("lat")][0]
         lon_name = [c for c in ds.coords if c.lower().startswith("lon")][0]
