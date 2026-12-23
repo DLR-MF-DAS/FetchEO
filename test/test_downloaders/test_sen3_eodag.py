@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 from rasterio.transform import from_origin
 
+from fetcheo.downloaders._sen3_common import build_output_config_hash
 from fetcheo.downloaders.sen3_eodag import Sentinel3SynergyDownloader
 
 
@@ -88,9 +89,17 @@ def test_sen3_eodag_fetch_emits_distinct_outputs_for_same_acquisition(mock_eodag
     assert second_report.download_successful is True
     assert first_report.variable_name == "Oa01_reflectance"
     assert second_report.variable_name == "Oa01_reflectance"
+    bbox = downloader._extract_bbox(TEST_POLYGON)
+    area_def = downloader._create_master_grid(bbox, downloader.resolution)
+    cfg_hash = build_output_config_hash(
+        bbox,
+        area_def,
+        edge_trim_fraction=downloader.edge_trim_fraction,
+        radius_of_influence_m=downloader._radius_of_influence,
+    )
     assert first_report.path != second_report.path
-    assert first_report.path.name == "S3_20210101_000000_tile-a_Oa01_reflectance.tif"
-    assert second_report.path.name == "S3_20210101_000000_tile-b_Oa01_reflectance.tif"
+    assert first_report.path.name == f"S3_20210101_000000_tile-a_Oa01_reflectance_{cfg_hash}.tif"
+    assert second_report.path.name == f"S3_20210101_000000_tile-b_Oa01_reflectance_{cfg_hash}.tif"
     assert first_report.path.exists()
     assert second_report.path.exists()
     assert first_report.metadata == {"note": "Exact timestamp preserved"}
@@ -125,7 +134,22 @@ def test_sen3_eodag_fetch_skips_existing_output_without_downloading(mock_eodag, 
             "id": "tile-a",
         }
 
-    existing_output = tmp_path / "S3_20210101_000000_tile-a_Oa01_reflectance.tif"
+    mock_gateway = mock_eodag.return_value
+    mock_gateway.search_all.return_value = [FakeItem()]
+
+    downloader = Sentinel3SynergyDownloader(
+        variables_to_files_map={"Oa01_reflectance": "Oa01_reflectance"}
+    )
+    bbox = downloader._extract_bbox(TEST_POLYGON)
+    area_def = downloader._create_master_grid(bbox, downloader.resolution)
+    cfg_hash = build_output_config_hash(
+        bbox,
+        area_def,
+        edge_trim_fraction=downloader.edge_trim_fraction,
+        radius_of_influence_m=downloader._radius_of_influence,
+    )
+
+    existing_output = tmp_path / f"S3_20210101_000000_tile-a_Oa01_reflectance_{cfg_hash}.tif"
     with rasterio.open(
         existing_output,
         "w",
@@ -138,13 +162,6 @@ def test_sen3_eodag_fetch_skips_existing_output_without_downloading(mock_eodag, 
         transform=from_origin(-124.0, 33.0, 0.01, 0.01),
     ) as dataset:
         dataset.write(np.array([[1.0]], dtype=np.float32), 1)
-
-    mock_gateway = mock_eodag.return_value
-    mock_gateway.search_all.return_value = [FakeItem()]
-
-    downloader = Sentinel3SynergyDownloader(
-        variables_to_files_map={"Oa01_reflectance": "Oa01_reflectance"}
-    )
 
     reports = downloader.fetch(
         polygon=TEST_POLYGON,
@@ -230,3 +247,96 @@ def test_sen3_eodag_fetch_reports_failed_swath_download(mock_eodag, tmp_path, mo
     assert report.acquisition_time == datetime.datetime(2021, 1, 1, 12, 34, 56, tzinfo=datetime.timezone.utc)
     assert report.path == tmp_path
     assert report.error == "Download failed for swath tile-a at 20210101_123456: service unavailable"
+
+
+@patch("fetcheo.downloaders.sen3_eodag.EODataAccessGateway")
+def test_sen3_eodag_different_resolution_does_not_reuse_stale_output(mock_eodag, tmp_path, monkeypatch):
+    """Changing resolution should produce a different config hash and trigger a fresh download."""
+    monkeypatch.setenv("CDSE_USERNAME", "dummy_user")
+    monkeypatch.setenv("CDSE_PASSWORD", "dummy_pass")
+
+    class FakeItem:
+        properties = {"datetime": "2021-01-01T00:00:00Z", "id": "tile-a"}
+
+    mock_gateway = mock_eodag.return_value
+    mock_gateway.search_all.return_value = [FakeItem()]
+    tile_dir = tmp_path / "tile_a"
+    tile_dir.mkdir()
+    mock_gateway.download.return_value = str(tile_dir)
+
+    dl_coarse = Sentinel3SynergyDownloader(
+        variables_to_files_map={"Oa01_reflectance": "Oa01_reflectance"},
+        resolution=0.01,
+    )
+    bbox = dl_coarse._extract_bbox(TEST_POLYGON)
+    coarse_hash = build_output_config_hash(
+        bbox,
+        dl_coarse._create_master_grid(bbox, dl_coarse.resolution),
+        edge_trim_fraction=dl_coarse.edge_trim_fraction,
+        radius_of_influence_m=dl_coarse._radius_of_influence,
+    )
+    stale_file = tmp_path / f"S3_20210101_000000_tile-a_Oa01_reflectance_{coarse_hash}.tif"
+    with rasterio.open(
+        stale_file,
+        "w",
+        driver="GTiff",
+        width=1,
+        height=1,
+        count=1,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=from_origin(-124.0, 33.0, 0.01, 0.01),
+    ) as dataset:
+        dataset.write(np.array([[1.0]], dtype=np.float32), 1)
+
+    dl_fine = Sentinel3SynergyDownloader(
+        variables_to_files_map={"Oa01_reflectance": "Oa01_reflectance"},
+        resolution=0.005,
+    )
+
+    def fake_process(*_args, **_kwargs):
+        data = xr.DataArray(
+            [np.full((2, 2), 9.0, dtype=np.float32)],
+            dims=["band", "y", "x"],
+            coords={"band": [1], "x": [-124.0, -123.995], "y": [33.0, 32.995]},
+        )
+        data.rio.write_crs("EPSG:4326", inplace=True)
+        return data
+
+    monkeypatch.setattr(dl_fine, "_process_swath_to_grid", fake_process)
+    reports = dl_fine.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=(TEST_START_DATE, TEST_END_DATE),
+        output_dir=tmp_path,
+        cache_dir=tmp_path,
+        show_progress=False,
+    )
+    assert mock_gateway.download.call_count == 1
+    assert len(reports) == 1
+    assert reports[0].download_successful is True
+    assert reports[0].path != stale_file
+
+
+@patch("fetcheo.downloaders.sen3_eodag.EODataAccessGateway")
+def test_sen3_eodag_resolve_nc_and_var_prefers_explicit_mapping(mock_eodag, tmp_path, monkeypatch):
+    """Explicit variables_to_files_map targets must take precedence over catalog aliases."""
+    monkeypatch.setenv("CDSE_USERNAME", "dummy_user")
+    monkeypatch.setenv("CDSE_PASSWORD", "dummy_pass")
+
+    downloader = Sentinel3SynergyDownloader(
+        variables_to_files_map={"CHL_NN": "custom_chl"}
+    )
+    custom_nc = tmp_path / "custom_chl.nc"
+    alias_nc = tmp_path / "chl_nn.nc"
+    custom_nc.write_bytes(b"custom")
+    alias_nc.write_bytes(b"alias")
+
+    nc_path, var_cands = downloader._resolve_nc_and_var(tmp_path, "custom_chl", "CHL_NN")
+    assert nc_path == custom_nc
+    assert var_cands[0] == "CHL_NN"
+
+    # When explicit file is absent, fall back to WATER_VARIABLE_SPECS alias
+    custom_nc.unlink()
+    fallback_path, fallback_cands = downloader._resolve_nc_and_var(tmp_path, "custom_chl", "CHL_NN")
+    assert fallback_path == alias_nc
+    assert "CHL_NN" in fallback_cands
