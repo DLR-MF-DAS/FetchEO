@@ -393,13 +393,21 @@ class DIVERainCellDownloader(BaseDownloader):
                 meta[field] = str(raw_val)
         return meta
 
-    def _build_cache_key(self, var_names: Sequence[str]) -> str:
+    def _build_cache_key(self, var_names: Sequence[str], nc_path: Optional[Path] = None) -> str:
         hasher = hashlib.sha256()
         parts = [
+            f"source={self.source_url_or_path}",
             f"vars={','.join(var_names)}",
             f"split={self.split_variables}",
             f"mask_invalid={self.mask_invalid}",
         ]
+        if nc_path is not None:
+            resolved = Path(nc_path).resolve()
+            parts.append(f"nc_path={resolved}")
+            if resolved.exists():
+                st = resolved.stat()
+                parts.append(f"size={st.st_size}")
+                parts.append(f"mtime_ns={st.st_mtime_ns}")
         hasher.update("|".join(parts).encode("utf-8"))
         return hasher.hexdigest()[:12]
 
@@ -495,7 +503,7 @@ class DIVERainCellDownloader(BaseDownloader):
                     }
                 ]
 
-            cache_key = self._build_cache_key(self.variables)
+            cache_key = self._build_cache_key(self.variables, nc_path=nc_path)
             pbar = tqdm(
                 total=len(selected_indices) * len(var_configs),
                 desc="Exporting DIVE rain-cell GeoTIFFs",
