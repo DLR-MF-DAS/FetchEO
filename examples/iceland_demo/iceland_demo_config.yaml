@@ -11,7 +11,7 @@ time_frame:
   start_date: "2024-08-26"
   end_date: "2024-08-26"
 
-clear_cache: null
+clear_cache: false
 
 downloaders:
   sen2_aws:
