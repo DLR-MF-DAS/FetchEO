@@ -16,6 +16,7 @@ import requests
 from affine import Affine
 from pystac_client import Client
 from rasterio.enums import Resampling
+from rasterio.errors import RasterioIOError
 from rasterio.mask import mask
 from requests.adapters import HTTPAdapter
 from shapely.geometry import shape
@@ -243,6 +244,26 @@ class Sen2AWSDownloader(BaseDownloader):
         reports.sort(key=lambda r: (r.acquisition_time, str(r.path)))
         return reports
 
+    @staticmethod
+    def _is_readable_raster(path: Path) -> bool:
+        """Return True if ``path`` exists and at least its first pixel is readable via rasterio."""
+        if not path.exists() or path.stat().st_size == 0:
+            return False
+        try:
+            with rasterio.open(path) as src:
+                _ = src.read(1, window=((0, 1), (0, 1)))
+            return True
+        except (FileNotFoundError, RasterioIOError, OSError, ValueError, PermissionError):
+            return False
+
+    @staticmethod
+    def _format_resolution_tag(target_resolution_m: Optional[float]) -> str:
+        """Format resolution cleanly for filenames without dots (e.g. 100.0 -> '_100m', 10.5 -> '_10p5m')."""
+        if target_resolution_m is None:
+            return ""
+        formatted = format(float(target_resolution_m), "g").replace(".", "p")
+        return f"_{formatted}m"
+
     def _ensure_download(
         self,
         item,
@@ -253,7 +274,8 @@ class Sen2AWSDownloader(BaseDownloader):
     ) -> list[Path]:
         """
         Ensure requested band assets for a STAC item exist in ``cache_dir``.
-        Downloads missing bands atomically via temporary ``.part`` files.
+        Validates cached rasters before reuse (evicting corrupt files) and downloads
+        missing bands atomically via temporary ``.part`` files.
         """
         cache_dir = Path(cache_dir)
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -266,9 +288,15 @@ class Sen2AWSDownloader(BaseDownloader):
                 mapped_key = self.S2_BAND_MAP.get(band.upper(), band.lower())
                 current_band_path = cache_dir / f"{tile_name}_{mapped_key}.tif"
 
-                if current_band_path.exists() and current_band_path.stat().st_size > 0:
-                    band_files.append(current_band_path)
-                    continue
+                if current_band_path.exists():
+                    if self._is_readable_raster(current_band_path):
+                        band_files.append(current_band_path)
+                        continue
+                    logger.warning(
+                        "Evicting corrupt or unreadable cached Sentinel-2 band: %s",
+                        current_band_path,
+                    )
+                    current_band_path.unlink(missing_ok=True)
 
                 if mapped_key not in item.assets:
                     raise ValueError(
@@ -288,6 +316,10 @@ class Sen2AWSDownloader(BaseDownloader):
                             for chunk in r.iter_content(chunk_size=65536):
                                 if chunk:
                                     f.write(chunk)
+                    if not self._is_readable_raster(part_path):
+                        raise RuntimeError(
+                            f"Downloaded band '{band}' from {url} is not a readable GeoTIFF."
+                        )
                     part_path.replace(current_band_path)
                 except Exception:
                     part_path.unlink(missing_ok=True)
@@ -462,7 +494,7 @@ class Sen2AWSDownloader(BaseDownloader):
         split_bands: bool,
     ) -> ItemDownloadReport:
         bands_tag = "-".join(b.upper() for b in bands)
-        res_tag = f"_{float(target_resolution_m)!r}m" if target_resolution_m is not None else ""
+        res_tag = self._format_resolution_tag(target_resolution_m)
         basename = f"{tile_name}_{bands_tag}{res_tag}_{poly_hash}"
         out_path = output_dir / f"{basename}.tif"
 
@@ -527,7 +559,7 @@ class Sen2AWSDownloader(BaseDownloader):
                 )
                 master_shape = (src_master.height, src_master.width)
 
-            # 3. Stack all channels (handling both 1-band spectral assets and 3-band VISUAL)
+            # 3. Stack, crop, downsample, and validate on a temporary file, then atomically publish
             temp_stack_path = output_dir / f".{basename}_{uuid.uuid4().hex}_stack.tif"
             try:
                 with rasterio.open(temp_stack_path, "w", **profile) as dst:
@@ -550,25 +582,27 @@ class Sen2AWSDownloader(BaseDownloader):
                                 dst.write(arr[local_idx], out_band_idx)
                                 dst.set_band_description(out_band_idx, descriptions[local_idx])
                                 out_band_idx += 1
+
+                # 4. Post-process on temp file so interrupted runs never publish unfinished outputs
+                if polygon:
+                    request_geom = shape(polygon)
+                    tile_geom = shape(item.geometry)
+                    if not request_geom.contains(tile_geom):
+                        self._crop_tile_to_polygon(temp_stack_path, polygon)
+
+                if target_resolution_m is not None:
+                    self._downsample_raster(temp_stack_path, target_resolution_m)
+
+                # 5. Validate readability BEFORE publishing to final out_path
+                if not self._is_readable_raster(temp_stack_path):
+                    raise RuntimeError(
+                        f"Output GeoTIFF failed readability validation: {temp_stack_path}"
+                    )
+
                 temp_stack_path.replace(out_path)
             except Exception:
                 temp_stack_path.unlink(missing_ok=True)
                 raise
-
-            # 4. Post-process: crop to polygon (unless polygon fully contains tile), then downsample
-            if polygon:
-                request_geom = shape(polygon)
-                tile_geom = shape(item.geometry)
-                if not request_geom.contains(tile_geom):
-                    self._crop_tile_to_polygon(out_path, polygon)
-
-            if target_resolution_m is not None:
-                self._downsample_raster(out_path, target_resolution_m)
-
-            # 5. Validate final GeoTIFF readability
-            is_valid = self._validate_geotiff(output_dir, basename).get(out_path, False)
-            if not is_valid:
-                raise RuntimeError(f"Output GeoTIFF failed readability validation: {out_path}")
 
             return ItemDownloadReport(
                 data_source="S2",
@@ -583,8 +617,7 @@ class Sen2AWSDownloader(BaseDownloader):
 
         except Exception as e:
             logger.error("Failed to process Sentinel-2 item %s (%s): %s", item.id, bands_tag, e)
-            # Only remove the incomplete output file; preserve shared cached raw bands.
-            out_path.unlink(missing_ok=True)
+            # Do not delete shared cached raw bands (corrupt ones are evicted on next read).
             return ItemDownloadReport(
                 data_source="S2",
                 variable_name=variable_name,
