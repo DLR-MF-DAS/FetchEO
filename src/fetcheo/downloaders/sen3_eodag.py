@@ -15,6 +15,7 @@ from fetcheo.downloaders._downloader import BaseDownloader, ItemDownloadReport
 from fetcheo.downloaders._sen3_common import (
     PreparedSwathGrid,
     WATER_VARIABLE_SPECS,
+    build_output_config_hash,
     decode_cloud_mask,
     decode_quality_mask,
     prepare_swath_grid,
@@ -101,6 +102,12 @@ class Sentinel3SynergyDownloader(BaseDownloader):
 
         bbox = self._extract_bbox(polygon)
         area_def = self._create_master_grid(bbox, resolution=self.resolution)
+        cfg_hash = build_output_config_hash(
+            bbox,
+            area_def,
+            edge_trim_fraction=self.edge_trim_fraction,
+            radius_of_influence_m=self._radius_of_influence,
+        )
 
         search_criteria = {
             "collection": self.collection,
@@ -127,7 +134,7 @@ class Sentinel3SynergyDownloader(BaseDownloader):
             # Pre-flight check: skip variables whose validated GeoTIFF already exists
             variables_to_process = {}
             for var_name, nc_filename in self.variables_to_files_map.items():
-                final_basename = f"S3_{exact_time_str}_{product_id}_{var_name}"
+                final_basename = f"S3_{exact_time_str}_{product_id}_{var_name}_{cfg_hash}"
                 final_tif_path = output_dir / f"{final_basename}.tif"
 
                 if final_tif_path.exists() and self._validate_geotiff(output_dir, final_basename).get(final_tif_path, False):
@@ -202,9 +209,20 @@ class Sentinel3SynergyDownloader(BaseDownloader):
         self, product_dir: Path, nc_filename: str, var_name: str
     ) -> Tuple[Path, Tuple[str, ...]]:
         direct_path = product_dir / f"{nc_filename}.nc"
+        if direct_path.exists():
+            if var_name in WATER_VARIABLE_SPECS:
+                spec = WATER_VARIABLE_SPECS[var_name]
+                matching_vars = tuple(
+                    dict.fromkeys(
+                        (var_name,)
+                        + tuple(v for s, v in spec.nc_candidates if s == nc_filename)
+                    )
+                )
+                return direct_path, matching_vars
+            return direct_path, (var_name,)
         if var_name in WATER_VARIABLE_SPECS:
             spec = WATER_VARIABLE_SPECS[var_name]
-            for stem, candidate_var in spec.nc_candidates:
+            for stem, _candidate_var in spec.nc_candidates:
                 cand_path = product_dir / f"{stem}.nc"
                 if cand_path.exists():
                     var_cands = tuple(dict.fromkeys(v for s, v in spec.nc_candidates if s == stem))
