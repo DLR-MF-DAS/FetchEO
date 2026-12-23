@@ -118,18 +118,32 @@ class Sen3WaterOpenEODownloader(BaseDownloader):
         start_dt: datetime.datetime,
         end_dt: datetime.datetime,
     ) -> List[Tuple[datetime.datetime, datetime.datetime]]:
+        """Split ``[start_dt, end_dt]`` into contiguous half-open ``[start, end)`` chunks.
+
+        openEO's ``temporal_extent`` is end-exclusive, so adjacent chunks share their
+        boundary (``next_start == prev_end``) and an inclusive date-only ``end_dt``
+        is extended by one day to avoid omitting acquisitions on the final day.
+        """
+        if end_dt == start_dt or (
+            end_dt.hour == 0
+            and end_dt.minute == 0
+            and end_dt.second == 0
+            and end_dt.microsecond == 0
+        ):
+            exclusive_end = end_dt + datetime.timedelta(days=1)
+        else:
+            exclusive_end = end_dt
+
         if not self.chunk_days or self.chunk_days <= 0:
-            return [(start_dt, end_dt)]
+            return [(start_dt, exclusive_end)]
 
         chunks: List[Tuple[datetime.datetime, datetime.datetime]] = []
         cursor = start_dt
         delta = datetime.timedelta(days=self.chunk_days)
-        while cursor <= end_dt:
-            chunk_end = min(cursor + delta - datetime.timedelta(days=1), end_dt)
-            if chunk_end < cursor:
-                chunk_end = end_dt
+        while cursor < exclusive_end:
+            chunk_end = min(cursor + delta, exclusive_end)
             chunks.append((cursor, chunk_end))
-            cursor = chunk_end + datetime.timedelta(days=1)
+            cursor = chunk_end
         return chunks
 
     def _extract_job_outputs(
@@ -270,6 +284,7 @@ class Sen3WaterOpenEODownloader(BaseDownloader):
                         )
                 else:
                     flags_data = None
+                    flags_valid_mask = None
                     flags_profile = None
 
                     for i, band_name in enumerate(self.bands, start=1):
@@ -286,6 +301,9 @@ class Sen3WaterOpenEODownloader(BaseDownloader):
 
                             if band_name == "FLAGS":
                                 flags_data = band_data
+                                flags_valid_mask = src.read_masks(i) > 0
+                                if src.nodata is not None and not np.isnan(src.nodata):
+                                    flags_valid_mask &= band_data != src.nodata
                                 flags_profile = profile
 
                             is_valid = self._validate_geotiff(output_dir, stem)[single_band_path]
@@ -314,6 +332,8 @@ class Sen3WaterOpenEODownloader(BaseDownloader):
                         cm_path = output_dir / f"{cm_stem}.tif"
                         try:
                             valid_mask = np.isfinite(flags_data)
+                            if flags_valid_mask is not None:
+                                valid_mask &= flags_valid_mask
                             int_flags = np.where(valid_mask, np.nan_to_num(flags_data, nan=0.0), 0).astype(
                                 np.uint64
                             )
