@@ -409,6 +409,116 @@ def test_split_bands_exports_separate_geotiffs_preserving_native_resolution(tmp_
         assert abs(src_b11.res[0]) == pytest.approx(20.0)
 
 
+def test_resolution_tag_formatting_distinct_and_clean():
+    """Integer resolutions keep clean '_100m' tags while fractional resolutions never collide."""
+    assert Sen2AWSDownloader._format_resolution_tag(None) == ""
+    assert Sen2AWSDownloader._format_resolution_tag(100.0) == "_100m"
+    assert Sen2AWSDownloader._format_resolution_tag(10.1) == "_10p1m"
+    assert Sen2AWSDownloader._format_resolution_tag(10.4) == "_10p4m"
+    assert "." not in Sen2AWSDownloader._format_resolution_tag(12.75)
+
+
+def test_corrupt_cached_band_is_evicted_and_redownloaded(tmp_path):
+    """Non-empty corrupt cached GeoTIFFs must be evicted and re-downloaded cleanly."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # Plant a corrupt non-empty file in cache for B4
+    corrupt_path = cache_dir / "S2_27VWL_20240715T125311_red.tif"
+    corrupt_path.write_bytes(b"not a real geotiff payload")
+
+    # Prepare valid GeoTIFF bytes that our mocked HTTP response will serve
+    valid_source = tmp_path / "source_red.tif"
+    _write_synthetic_utm_tif(
+        valid_source,
+        data=np.full((1, 20, 20), 777, dtype=np.uint16),
+        origin_x=400000.0,
+        origin_y=7110000.0,
+        res_m=10.0,
+    )
+    valid_bytes = valid_source.read_bytes()
+
+    tile_geom = _utm_box_to_wgs84_polygon(400000.0, 7109800.0, 400200.0, 7110000.0)
+    item = _make_mock_stac_item(
+        item_id="S2A_27VWL_20240715_0_L2A",
+        mgrs_tile="27VWL",
+        dt_str="2024-07-15T12:53:11Z",
+        tile_geom=tile_geom,
+        assets={"red": "https://example.com/B04.tif"},
+    )
+
+    mock_resp = MagicMock()
+    mock_resp.__enter__.return_value = mock_resp
+    mock_resp.__exit__.return_value = False
+    mock_resp.raise_for_status.return_value = None
+    mock_resp.iter_content.return_value = [valid_bytes]
+
+    mock_session = MagicMock()
+    mock_session.get.return_value = mock_resp
+
+    dl = Sen2AWSDownloader(bands=["B4"], max_workers=1)
+    with patch.object(dl, "_build_session", return_value=mock_session):
+        paths = dl._ensure_download(
+            item, ["B4"], "S2_27VWL_20240715T125311", cache_dir=cache_dir
+        )
+
+    assert len(paths) == 1
+    assert mock_session.get.call_count == 1
+    assert Sen2AWSDownloader._is_readable_raster(paths[0])
+    with rasterio.open(paths[0]) as src:
+        assert int(src.read(1).mean()) == 777
+
+
+def test_interrupted_postprocessing_never_publishes_out_path(tmp_path):
+    """If post-processing fails, final out_path must never exist and temp stack must be cleaned."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _write_synthetic_utm_tif(
+        cache_dir / "S2_27VWL_20240715T125311_red.tif",
+        data=np.full((1, 40, 40), 1000, dtype=np.uint16),
+        origin_x=400000.0,
+        origin_y=7110000.0,
+        res_m=10.0,
+    )
+
+    tile_geom = _utm_box_to_wgs84_polygon(400000.0, 7109600.0, 400400.0, 7110000.0)
+    item = _make_mock_stac_item(
+        item_id="S2A_27VWL_20240715_0_L2A",
+        mgrs_tile="27VWL",
+        dt_str="2024-07-15T12:53:11Z",
+        tile_geom=tile_geom,
+        assets={"red": "https://example.com/B04.tif"},
+    )
+    mock_search = MagicMock()
+    mock_search.items.return_value = [item]
+    mock_catalog = MagicMock()
+    mock_catalog.search.return_value = mock_search
+
+    out_dir = tmp_path / "out_atomic"
+    dl = Sen2AWSDownloader(bands=["B4"], target_resolution_m=50.0, max_workers=1)
+    dl.catalog = mock_catalog
+
+    def _fail_and_verify_unpublished(raster_path, res_m):
+        # Verify out_path has NOT been published yet when downsampling starts!
+        published_tifs = [p for p in out_dir.glob("*.tif") if not p.name.startswith(".")]
+        assert published_tifs == []
+        raise RuntimeError("simulated interruption")
+
+    with patch.object(dl, "_downsample_raster", side_effect=_fail_and_verify_unpublished):
+        reports = dl.fetch(
+            polygon=tile_geom,
+            time_frame=(datetime.datetime(2024, 7, 15), datetime.datetime(2024, 7, 15)),
+            output_dir=out_dir,
+            cache_dir=cache_dir,
+            show_progress=False,
+        )
+
+    assert len(reports) == 1
+    assert reports[0].download_successful is False
+    # Neither final out_path nor hidden temp files should remain
+    assert list(out_dir.glob("*.tif")) == []
+
+
 def test_sen2_aws_integration(tmp_path):
     """
     Live integration test for Sen2AWSDownloader against Element84 Earth Search STAC on AWS.
