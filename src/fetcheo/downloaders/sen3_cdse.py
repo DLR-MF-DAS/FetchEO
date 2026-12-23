@@ -26,6 +26,7 @@ from fetcheo.downloaders._sen3_common import (
     PRODUCT_TYPE_INFO,
     VariableSpec,
     build_area_definition,
+    build_output_config_hash,
     build_retry_session,
     decode_cloud_mask,
     decode_quality_mask,
@@ -455,10 +456,17 @@ class Sen3CDSEDownloader(BaseDownloader):
         }
 
         # 1. Pre-flight check: skip variables whose validated GeoTIFF already exists
+        cfg_hash = build_output_config_hash(
+            bbox,
+            area_def,
+            edge_trim_fraction=self.edge_trim_fraction,
+            mask_clouds=self.mask_clouds,
+            radius_of_influence_m=self.default_radius_m,
+        )
         reports: List[ItemDownloadReport] = []
         pending_vars: List[Tuple[str, Path]] = []
         for var_name in self.variables:
-            stem = f"S3_{self.product_type}_{acq_str}_{short_id}_{var_name}"
+            stem = f"S3_{self.product_type}_{acq_str}_{short_id}_{var_name}_{cfg_hash}"
             tif_path = output_dir / f"{stem}.tif"
             if tif_path.exists() and self._validate_geotiff(output_dir, stem).get(tif_path, False):
                 reports.append(
@@ -620,7 +628,11 @@ class Sen3CDSEDownloader(BaseDownloader):
                     sub_da.values.astype(np.float32), fill_value=np.nan
                 ).astype(np.float32)
 
-                if self.mask_clouds and gridded_cloud is not None:
+                if self.mask_clouds:
+                    if gridded_cloud is None:
+                        raise RuntimeError(
+                            f"Cloud masking requested (mask_clouds=True) but cloud mask is unavailable for {item_id}"
+                        )
                     gridded[gridded_cloud == 1] = np.nan
 
                 da_out = prepared.to_dataarray(gridded, nodata=np.nan)
