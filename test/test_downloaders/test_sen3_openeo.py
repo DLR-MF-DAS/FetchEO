@@ -265,3 +265,85 @@ def test_split_band_count_mismatch_yields_failed_reports(mock_connect, tmp_path)
     assert {r.variable_name for r in reports} == {"B01", "B02"}
     assert not any(r.download_successful for r in reports)
     assert all("mismatch" in (r.error or "").lower() for r in reports)
+
+
+@patch("fetcheo.downloaders.sen3_openeo.openeo.connect")
+def test_split_time_frame_uses_contiguous_half_open_intervals(mock_connect):
+    """openEO temporal_extent is end-exclusive, so chunks must share boundaries and include end_dt."""
+    mock_connection = MagicMock()
+    mock_connect.return_value = mock_connection
+    mock_connection.authenticate_oidc.return_value = None
+
+    downloader = Sen3WaterOpenEODownloader(bands=["B01"], chunk_days=14)
+    chunks = downloader._split_time_frame(
+        datetime.datetime(2021, 1, 1),
+        datetime.datetime(2021, 1, 31),
+    )
+    assert chunks == [
+        (datetime.datetime(2021, 1, 1), datetime.datetime(2021, 1, 15)),
+        (datetime.datetime(2021, 1, 15), datetime.datetime(2021, 1, 29)),
+        (datetime.datetime(2021, 1, 29), datetime.datetime(2021, 2, 1)),
+    ]
+
+    # Single-day inclusive range should become a 1-day half-open interval
+    single = downloader._split_time_frame(
+        datetime.datetime(2021, 1, 1),
+        datetime.datetime(2021, 1, 1),
+    )
+    assert single == [(datetime.datetime(2021, 1, 1), datetime.datetime(2021, 1, 2))]
+
+
+@patch("fetcheo.downloaders.sen3_openeo.openeo.connect")
+def test_cloud_mask_preserves_finite_nodata_as_255(mock_connect, tmp_path):
+    """Finite nodata sentinels (e.g. 0) in FLAGS must map to 255 in CLOUD_MASK, not 0 (clear)."""
+    mock_connection = MagicMock()
+    mock_connect.return_value = mock_connection
+    mock_connection.authenticate_oidc.return_value = None
+
+    def _write_flags_tiff(path):
+        transform = from_bounds(-124.0, 32.9, -123.9, 33.0, 2, 2)
+        profile = {
+            "driver": "GTiff",
+            "dtype": "float32",
+            "width": 2,
+            "height": 2,
+            "count": 2,
+            "crs": "EPSG:4326",
+            "transform": transform,
+            "nodata": 0.0,
+        }
+        b01 = np.array([[0.0, 0.1], [0.2, 0.3]], dtype=np.float32)
+        # (0,0)=0 (nodata), (0,1)=2 (clear water), (1,0)=2|8 (cloud), (1,1)=2|(1<<23) (cloud ambiguous)
+        flags = np.array(
+            [[0.0, 2.0], [float(2 | 8), float(2 | (1 << 23))]],
+            dtype=np.float32,
+        )
+        with rasterio.open(path, "w", **profile) as dst:
+            dst.write(b01, 1)
+            dst.write(flags, 2)
+
+    _configure_mock_connection(
+        mock_connection,
+        _make_download_files_side_effect(tmp_path, _write_flags_tiff),
+    )
+
+    downloader = Sen3WaterOpenEODownloader(bands=["B01", "FLAGS"], emit_cloud_mask=True)
+    reports = downloader.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=(TEST_START_DATE, TEST_END_DATE),
+        output_dir=tmp_path,
+        cache_dir=tmp_path,
+        show_progress=False,
+    )
+
+    by_var = {r.variable_name: r for r in reports}
+    assert set(by_var.keys()) == {"B01", "FLAGS", "CLOUD_MASK"}
+    assert by_var["CLOUD_MASK"].download_successful is True
+
+    with rasterio.open(by_var["CLOUD_MASK"].path) as src:
+        cm = src.read(1)
+        assert cm[0, 0] == 255  # nodata sentinel preserved as 255, not 0 (clear)
+        assert cm[0, 1] == 0    # clear water
+        assert cm[1, 0] == 1    # CLOUD bit
+        assert cm[1, 1] == 1    # CLOUD_AMBIGUOUS bit
+
