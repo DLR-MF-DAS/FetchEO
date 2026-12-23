@@ -26,6 +26,8 @@ DOWNLOADER_DICT = {
     'dive_era5': 'fetcheo.downloaders.dive_era5.DIVEERA5Downloader',
     'dive_raincell': 'fetcheo.downloaders.dive_raincell.DIVERainCellDownloader',
     'modis_ndvi': 'fetcheo.downloaders.modis_ndvi.MODISNDVIDownloader',
+    'sen3_cdse': 'fetcheo.downloaders.sen3_cdse.Sen3CDSEDownloader',
+    'sen3_pc': 'fetcheo.downloaders.sen3_pc.Sen3PlanetaryComputerDownloader',
     'sen3_openeo': 'fetcheo.downloaders.sen3_openeo.Sen3WaterOpenEODownloader',
     'sen3_eodag': 'fetcheo.downloaders.sen3_eodag.Sentinel3SynergyDownloader',
     'apn_acoustic_survey': 'fetcheo.downloaders.apn_acoustic_survey.APNAcousticSurveyDownloader',
