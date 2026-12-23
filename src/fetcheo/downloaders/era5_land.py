@@ -429,7 +429,7 @@ class ERA5LandDownloader(BaseDownloader):
 
                 merged = xr.merge(datasets, compat="override")
                 tmp_merged = target.with_suffix(".nc.tmp")
-                merged.to_netcdf(tmp_merged)
+                merged.to_netcdf(tmp_merged, engine=self.engine)
                 os.replace(tmp_merged, target)
             finally:
                 for ds in datasets:
