@@ -462,7 +462,7 @@ class Sen2AWSDownloader(BaseDownloader):
         split_bands: bool,
     ) -> ItemDownloadReport:
         bands_tag = "-".join(b.upper() for b in bands)
-        res_tag = f"_{int(round(target_resolution_m))}m" if target_resolution_m else ""
+        res_tag = f"_{float(target_resolution_m)!r}m" if target_resolution_m is not None else ""
         basename = f"{tile_name}_{bands_tag}{res_tag}_{poly_hash}"
         out_path = output_dir / f"{basename}.tif"
 
