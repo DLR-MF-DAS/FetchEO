@@ -78,6 +78,7 @@ class Sen2AWSDownloader(BaseDownloader):
         target_resolution_m: Optional[float] = None,
         max_cloud_cover: Optional[float] = None,
         max_workers: int = 5,
+        split_bands: bool = False,
         stac_url: str = DEFAULT_STAC_URL,
         requests_timeout: int = 120,
     ) -> None:
@@ -99,6 +100,7 @@ class Sen2AWSDownloader(BaseDownloader):
         self.target_resolution_m = target_resolution_m
         self.max_cloud_cover = max_cloud_cover
         self.max_workers = max_workers
+        self.split_bands = bool(split_bands)
         self.stac_url = stac_url
         self.requests_timeout = requests_timeout
         self._catalog: Optional[Client] = None
@@ -143,6 +145,7 @@ class Sen2AWSDownloader(BaseDownloader):
         target_resolution_m: Optional[float] = None,
         max_cloud_cover: Optional[float] = None,
         max_workers: Optional[int] = None,
+        split_bands: Optional[bool] = None,
     ) -> List[ItemDownloadReport]:
         """
         Search Element84 Earth Search STAC and download matching Sentinel-2 scenes
@@ -161,6 +164,7 @@ class Sen2AWSDownloader(BaseDownloader):
             max_cloud_cover if max_cloud_cover is not None else self.max_cloud_cover
         )
         effective_workers = max_workers if max_workers is not None else self.max_workers
+        effective_split = self.split_bands if split_bands is None else bool(split_bands)
 
         if not effective_bands:
             raise ValueError("bands must contain at least one non-empty band name.")
@@ -220,6 +224,7 @@ class Sen2AWSDownloader(BaseDownloader):
                     effective_bands,
                     polygon,
                     effective_res,
+                    effective_split,
                 ): item
                 for item in items
             }
@@ -232,7 +237,7 @@ class Sen2AWSDownloader(BaseDownloader):
                 disable=not show_progress,
             )
             for future in iterator:
-                reports.append(future.result())
+                reports.extend(future.result())
 
         # Deterministic ordering by acquisition_time and path
         reports.sort(key=lambda r: (r.acquisition_time, str(r.path)))
@@ -439,26 +444,25 @@ class Sen2AWSDownloader(BaseDownloader):
             return ["VISUAL_R", "VISUAL_G", "VISUAL_B"]
         return [f"{band_label}_{i}" for i in range(1, count + 1)]
 
-    def _download_single_image(
+    def _export_band_group(
         self,
+        *,
         item,
         output_dir: Path,
         cache_dir: Path,
         collection: str,
         bands: Sequence[str],
         polygon: dict,
-        target_resolution_m: Optional[float] = None,
+        target_resolution_m: Optional[float],
+        acquisition_dt: datetime.datetime,
+        metadata: dict,
+        mgrs_tile: str,
+        tile_name: str,
+        poly_hash: str,
+        split_bands: bool,
     ) -> ItemDownloadReport:
-        acq_time_str = item.properties["datetime"].replace("Z", "+00:00")
-        acquisition_dt = datetime.datetime.fromisoformat(acq_time_str).replace(tzinfo=None)
-        metadata = dict(item.properties)
-
-        mgrs_tile = self._resolve_mgrs_tile(metadata)
-        poly_hash = self._canonical_polygon_hash(polygon)
         bands_tag = "-".join(b.upper() for b in bands)
         res_tag = f"_{int(round(target_resolution_m))}m" if target_resolution_m else ""
-
-        tile_name = f"S2_{mgrs_tile}_{acquisition_dt.strftime('%Y%m%dT%H%M%S')}"
         basename = f"{tile_name}_{bands_tag}{res_tag}_{poly_hash}"
         out_path = output_dir / f"{basename}.tif"
 
@@ -472,6 +476,7 @@ class Sen2AWSDownloader(BaseDownloader):
             "mgrs_tile": mgrs_tile,
             "bands": list(bands),
             "target_resolution_m": target_resolution_m,
+            "split_bands": split_bands,
         }
 
         # Reuse valid existing output if already exported
@@ -493,7 +498,7 @@ class Sen2AWSDownloader(BaseDownloader):
                 item, bands, tile_name, cache_dir=cache_dir
             )
 
-            # 2. Inspect all band assets to determine master grid, total band count, and common dtype
+            # 2. Inspect band assets to determine master grid, total band count, and common dtype
             master_file = band_files[0]
             max_pixels = -1
             total_bands = 0
@@ -577,7 +582,7 @@ class Sen2AWSDownloader(BaseDownloader):
             )
 
         except Exception as e:
-            logger.error("Failed to process Sentinel-2 item %s: %s", item.id, e)
+            logger.error("Failed to process Sentinel-2 item %s (%s): %s", item.id, bands_tag, e)
             # Only remove the incomplete output file; preserve shared cached raw bands.
             out_path.unlink(missing_ok=True)
             return ItemDownloadReport(
@@ -591,3 +596,42 @@ class Sen2AWSDownloader(BaseDownloader):
                 error=str(e),
                 metadata=report_metadata,
             )
+
+    def _download_single_image(
+        self,
+        item,
+        output_dir: Path,
+        cache_dir: Path,
+        collection: str,
+        bands: Sequence[str],
+        polygon: dict,
+        target_resolution_m: Optional[float] = None,
+        split_bands: bool = False,
+    ) -> List[ItemDownloadReport]:
+        acq_time_str = item.properties["datetime"].replace("Z", "+00:00")
+        acquisition_dt = datetime.datetime.fromisoformat(acq_time_str).replace(tzinfo=None)
+        metadata = dict(item.properties)
+
+        mgrs_tile = self._resolve_mgrs_tile(metadata)
+        poly_hash = self._canonical_polygon_hash(polygon)
+        tile_name = f"S2_{mgrs_tile}_{acquisition_dt.strftime('%Y%m%dT%H%M%S')}"
+
+        band_groups: list[Sequence[str]] = [[b] for b in bands] if split_bands else [bands]
+        return [
+            self._export_band_group(
+                item=item,
+                output_dir=output_dir,
+                cache_dir=cache_dir,
+                collection=collection,
+                bands=group,
+                polygon=polygon,
+                target_resolution_m=target_resolution_m,
+                acquisition_dt=acquisition_dt,
+                metadata=metadata,
+                mgrs_tile=mgrs_tile,
+                tile_name=tile_name,
+                poly_hash=poly_hash,
+                split_bands=split_bands,
+            )
+            for group in band_groups
+        ]

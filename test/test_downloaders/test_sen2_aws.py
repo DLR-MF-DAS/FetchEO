@@ -347,6 +347,68 @@ def test_fetcheo_loader_and_duckdb_no_collision_for_same_timestamp_tiles(tmp_pat
     assert meta0["mgrs_tile"] == "27VWL"
 
 
+def test_split_bands_exports_separate_geotiffs_preserving_native_resolution(tmp_path):
+    """When split_bands=True, each requested band is exported as its own GeoTIFF at native resolution."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _write_synthetic_utm_tif(
+        cache_dir / "S2_27VWL_20240715T125311_red.tif",
+        data=np.full((1, 40, 40), 1000, dtype=np.uint16),
+        origin_x=400000.0,
+        origin_y=7110000.0,
+        res_m=10.0,
+    )
+    _write_synthetic_utm_tif(
+        cache_dir / "S2_27VWL_20240715T125311_swir16.tif",
+        data=np.full((1, 20, 20), 2500, dtype=np.uint16),
+        origin_x=400000.0,
+        origin_y=7110000.0,
+        res_m=20.0,
+    )
+
+    tile_geom = _utm_box_to_wgs84_polygon(400000.0, 7109600.0, 400400.0, 7110000.0)
+    item = _make_mock_stac_item(
+        item_id="S2A_27VWL_20240715_0_L2A",
+        mgrs_tile="27VWL",
+        dt_str="2024-07-15T12:53:11Z",
+        tile_geom=tile_geom,
+        assets={"red": "https://example.com/B04.tif", "swir16": "https://example.com/B11.tif"},
+    )
+
+    mock_search = MagicMock()
+    mock_search.items.return_value = [item]
+    mock_catalog = MagicMock()
+    mock_catalog.search.return_value = mock_search
+
+    dl = Sen2AWSDownloader(bands=["B4", "B11"], split_bands=True, max_workers=1)
+    dl.catalog = mock_catalog
+
+    reports = dl.fetch(
+        polygon=tile_geom,
+        time_frame=(datetime.datetime(2024, 7, 15), datetime.datetime(2024, 7, 15)),
+        output_dir=tmp_path / "out_split",
+        cache_dir=cache_dir,
+        show_progress=False,
+    )
+
+    assert len(reports) == 2
+    assert all(r.download_successful for r in reports)
+    by_var = {r.variable_name: r for r in reports}
+    assert set(by_var.keys()) == {"sentinel-2-l2a_27VWL_B4", "sentinel-2-l2a_27VWL_B11"}
+
+    with rasterio.open(by_var["sentinel-2-l2a_27VWL_B4"].path) as src_b4:
+        assert src_b4.count == 1
+        assert src_b4.descriptions == ("B4",)
+        assert src_b4.shape == (40, 40)
+        assert abs(src_b4.res[0]) == pytest.approx(10.0)
+
+    with rasterio.open(by_var["sentinel-2-l2a_27VWL_B11"].path) as src_b11:
+        assert src_b11.count == 1
+        assert src_b11.descriptions == ("B11",)
+        assert src_b11.shape == (20, 20)
+        assert abs(src_b11.res[0]) == pytest.approx(20.0)
+
+
 def test_sen2_aws_integration(tmp_path):
     """
     Live integration test for Sen2AWSDownloader against Element84 Earth Search STAC on AWS.
