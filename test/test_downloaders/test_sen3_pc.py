@@ -135,6 +135,102 @@ def test_sen3_pc_zero_auth_fetch_emits_cloud_mask_and_unmasked_band(tmp_path, mo
         assert np.allclose(band, 0.04)
 
 
+def test_sen3_pc_distinct_configs_do_not_reuse_stale_geotiffs(tmp_path, monkeypatch):
+    nc_files = _write_synthetic_pc_assets(tmp_path / "src_nc")
+    item = {
+        "id": "S3A_OL_2_WFR_20210102T182219_20210102T182519_0179_067_027_2340",
+        "properties": {
+            "datetime": "2021-01-02T18:22:19Z",
+            "start_datetime": "2021-01-02T18:22:19Z",
+            "platform": "Sentinel-3A",
+            "eo:cloud_cover": 25.0,
+        },
+        "assets": {
+            "geo-coordinates": {"href": "https://blob.example/geo_coordinates.nc"},
+            "wqsf": {"href": "https://blob.example/wqsf.nc"},
+            "oa01-reflectance": {"href": "https://blob.example/Oa01_reflectance.nc"},
+        },
+    }
+    out_dir = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+
+    def _run(mask_clouds: bool):
+        dl = Sen3PlanetaryComputerDownloader(
+            product_type="OL_2_WFR",
+            variables=["Oa01_reflectance"],
+            include_cloud_mask=False,
+            mask_clouds=mask_clouds,
+            resolution_deg=0.02,
+            max_workers=1,
+        )
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = {"features": [item], "links": []}
+        fake_resp.raise_for_status.return_value = None
+        monkeypatch.setattr(dl.session, "request", lambda *a, **k: fake_resp)
+        monkeypatch.setattr(dl, "_download_asset", lambda _d, k, _a: nc_files[k])
+        reports = dl.fetch(
+            polygon=TEST_POLYGON,
+            time_frame=TEST_TIME_FRAME,
+            output_dir=out_dir,
+            cache_dir=cache_dir,
+            show_progress=False,
+        )
+        assert len(reports) == 1
+        assert reports[0].download_successful is True
+        return reports[0]
+
+    r_unmasked = _run(mask_clouds=False)
+    r_masked = _run(mask_clouds=True)
+    assert r_unmasked.path != r_masked.path
+    with rasterio.open(r_masked.path) as src:
+        arr = src.read(1)
+        assert np.isnan(arr).any() and np.isfinite(arr).any()
+
+
+def test_sen3_pc_mask_clouds_fails_when_flag_asset_missing(tmp_path, monkeypatch):
+    nc_files = _write_synthetic_pc_assets(tmp_path / "src_nc")
+    item = {
+        "id": "S3A_OL_2_WFR_20210102T182219_20210102T182519_0179_067_027_2340",
+        "properties": {
+            "datetime": "2021-01-02T18:22:19Z",
+            "start_datetime": "2021-01-02T18:22:19Z",
+            "platform": "Sentinel-3A",
+            "eo:cloud_cover": 25.0,
+        },
+        "assets": {
+            "geo-coordinates": {"href": "https://blob.example/geo_coordinates.nc"},
+            "oa01-reflectance": {"href": "https://blob.example/Oa01_reflectance.nc"},
+        },
+    }
+
+    dl = Sen3PlanetaryComputerDownloader(
+        product_type="OL_2_WFR",
+        variables=["Oa01_reflectance"],
+        include_cloud_mask=False,
+        mask_clouds=True,
+        resolution_deg=0.02,
+        max_workers=1,
+    )
+    fake_resp = MagicMock()
+    fake_resp.json.return_value = {"features": [item], "links": []}
+    fake_resp.raise_for_status.return_value = None
+    monkeypatch.setattr(dl.session, "request", lambda *a, **k: fake_resp)
+    monkeypatch.setattr(dl, "_download_asset", lambda _d, k, _a: nc_files[k])
+
+    out_dir = tmp_path / "out"
+    reports = dl.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=TEST_TIME_FRAME,
+        output_dir=out_dir,
+        cache_dir=tmp_path / "cache",
+        show_progress=False,
+    )
+    assert len(reports) == 1
+    assert reports[0].download_successful is False
+    assert "cloud mask is unavailable" in (reports[0].error or "").lower()
+    assert not list(out_dir.glob("*.tif"))
+
+
 def test_sen3_pc_integration(tmp_path):
     """Live zero-auth integration test; runs only when RUN_INTEGRATION=1."""
     if os.environ.get("RUN_INTEGRATION") != "1":
