@@ -437,6 +437,12 @@ def main() -> None:
     date_label = cfg["time_frame"]["start_date"]
 
     catalog_df = load_catalog(db_path, location_nickname)
+    start_date = pd.Timestamp(cfg["time_frame"]["start_date"])
+    end_date = pd.Timestamp(cfg["time_frame"]["end_date"]) + pd.Timedelta(days=1)
+    catalog_df = catalog_df[
+        (catalog_df["acquisition_time"] >= start_date)
+        & (catalog_df["acquisition_time"] < end_date)
+    ].copy()
     print(f"Loaded {len(catalog_df)} successful records from {db_path}")
 
     s2_df = catalog_df[catalog_df["data_source"] == "S2"]
