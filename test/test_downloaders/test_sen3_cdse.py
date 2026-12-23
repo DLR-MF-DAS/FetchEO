@@ -245,6 +245,94 @@ def test_sen3_cdse_skip_fully_cloudy_avoids_band_downloads(tmp_path, monkeypatch
     assert downloaded == ["geo-coordinates", "wqsf"]
 
 
+def test_sen3_cdse_distinct_configs_do_not_reuse_stale_geotiffs(tmp_path, monkeypatch):
+    monkeypatch.setenv("CDSE_USER", "u")
+    monkeypatch.setenv("CDSE_PASS", "p")
+
+    nc_files = _write_synthetic_s3_assets(tmp_path / "src_nc", all_cloudy=False)
+    item = _fake_stac_item(
+        "S3A_OL_2_WFR____20260702T180000_20260702T180300_20260703T000000_0180_141_266_1800_MAR_O_NT_004",
+        "2026-07-02T18:00:00Z",
+        "sentinel-3-olci-2-wfr-ntc",
+    )
+    out_dir = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+
+    def _run(resolution_deg: float, mask_clouds: bool):
+        dl = Sen3CDSEDownloader(
+            product_type="OL_2_WFR",
+            variables=["CHL_NN"],
+            include_cloud_mask=False,
+            resolution_deg=resolution_deg,
+            mask_clouds=mask_clouds,
+            max_workers=1,
+        )
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = {"features": [item], "links": []}
+        monkeypatch.setattr(dl, "_request_with_rate_limit", lambda *a, **k: fake_resp)
+        monkeypatch.setattr(dl, "_download_asset", lambda _d, k, _a: nc_files[k])
+        reports = dl.fetch(
+            polygon=TEST_POLYGON,
+            time_frame=TEST_TIME_FRAME,
+            output_dir=out_dir,
+            cache_dir=cache_dir,
+            show_progress=False,
+        )
+        assert len(reports) == 1
+        assert reports[0].download_successful is True
+        return reports[0]
+
+    r_unmasked = _run(resolution_deg=0.02, mask_clouds=False)
+    r_masked = _run(resolution_deg=0.02, mask_clouds=True)
+    r_finer = _run(resolution_deg=0.01, mask_clouds=False)
+
+    assert len({r_unmasked.path, r_masked.path, r_finer.path}) == 3
+    with rasterio.open(r_unmasked.path) as src:
+        assert np.allclose(src.read(1), 1.5)
+    with rasterio.open(r_masked.path) as src:
+        arr = src.read(1)
+        assert np.isnan(arr).any() and np.isfinite(arr).any()
+
+
+def test_sen3_cdse_mask_clouds_fails_when_flag_asset_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv("CDSE_USER", "u")
+    monkeypatch.setenv("CDSE_PASS", "p")
+
+    nc_files = _write_synthetic_s3_assets(tmp_path / "src_nc", all_cloudy=False)
+    item = _fake_stac_item(
+        "S3A_OL_2_WFR____20260702T180000_20260702T180300_20260703T000000_0180_141_266_1800_MAR_O_NT_004",
+        "2026-07-02T18:00:00Z",
+        "sentinel-3-olci-2-wfr-ntc",
+    )
+    del item["assets"]["wqsf"]
+
+    dl = Sen3CDSEDownloader(
+        product_type="OL_2_WFR",
+        variables=["CHL_NN"],
+        include_cloud_mask=False,
+        mask_clouds=True,
+        resolution_deg=0.02,
+        max_workers=1,
+    )
+    fake_resp = MagicMock()
+    fake_resp.json.return_value = {"features": [item], "links": []}
+    monkeypatch.setattr(dl, "_request_with_rate_limit", lambda *a, **k: fake_resp)
+    monkeypatch.setattr(dl, "_download_asset", lambda _d, k, _a: nc_files[k])
+
+    out_dir = tmp_path / "out"
+    reports = dl.fetch(
+        polygon=TEST_POLYGON,
+        time_frame=TEST_TIME_FRAME,
+        output_dir=out_dir,
+        cache_dir=tmp_path / "cache",
+        show_progress=False,
+    )
+    assert len(reports) == 1
+    assert reports[0].download_successful is False
+    assert "cloud mask is unavailable" in (reports[0].error or "").lower()
+    assert not list(out_dir.glob("*.tif"))
+
+
 def test_sen3_cdse_integration(tmp_path):
     """Live integration test; runs only when RUN_INTEGRATION=1."""
     if os.environ.get("RUN_INTEGRATION") != "1":
