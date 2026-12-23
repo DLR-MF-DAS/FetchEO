@@ -33,7 +33,9 @@ DOWNLOADER_DICT = {
 }
 
 
-def _should_clear_cache(name: str, clear_cache: Union[bool, str, Sequence[str]]) -> bool:
+def _should_clear_cache(name: str, clear_cache: Optional[Union[bool, str, Sequence[str]]]) -> bool:
+    if clear_cache is None:
+        return False
     if isinstance(clear_cache, bool):
         return clear_cache
     if isinstance(clear_cache, str):
