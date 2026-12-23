@@ -13,6 +13,8 @@ Provides:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import os
@@ -29,6 +31,7 @@ import rioxarray  # noqa: F401
 import xarray as xr
 from pyresample.geometry import AreaDefinition, SwathDefinition
 from pyresample.kd_tree import get_neighbour_info, get_sample_from_neighbour_info
+from rasterio.transform import from_bounds
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -507,13 +510,22 @@ class PreparedSwathGrid:
         gridded: np.ndarray,
         nodata: float | int,
     ) -> xr.DataArray:
-        """Wrap a 2D resampled array as a georeferenced 3D ``(band, y, x)`` DataArray."""
+        """Wrap a 2D resampled array as a georeferenced 3D ``(band, y, x)`` DataArray.
+
+        Writes an explicit affine transform from ``area_def.area_extent`` so that
+        singleton-axis (1-pixel wide or tall) grids retain their exact spatial footprint.
+        """
         da = xr.DataArray(
             gridded[np.newaxis, :, :],
             dims=["band", "y", "x"],
             coords={"band": [1], "y": self.target_y, "x": self.target_x},
         )
+        xmin, ymin, xmax, ymax = [float(v) for v in self.area_def.area_extent]
+        transform = from_bounds(
+            xmin, ymin, xmax, ymax, int(self.area_def.width), int(self.area_def.height)
+        )
         da.rio.write_crs("EPSG:4326", inplace=True)
+        da.rio.write_transform(transform, inplace=True)
         da.rio.write_nodata(nodata, inplace=True)
         return da
 
@@ -554,19 +566,8 @@ def prepare_swath_grid(
         pad_lat = max(0.05, (3.0 * radius_of_influence_m) / 111320.0)
         pad_lon = max(0.05, (3.0 * radius_of_influence_m) / (111320.0 * cos_lat))
 
-    # Exact overlap check against target bbox
-    in_bbox = (
-        np.isfinite(trimmed_lons)
-        & np.isfinite(trimmed_lats)
-        & (trimmed_lons >= xmin)
-        & (trimmed_lons <= xmax)
-        & (trimmed_lats >= ymin)
-        & (trimmed_lats <= ymax)
-    )
-    if not np.any(in_bbox):
-        return None
-
-    # Padded slice so boundary pixels near bbox edges still find nearest neighbours
+    # Select swath candidates within the padded AOI so small AOIs falling between
+    # native pixel centers (but within radius_of_influence_m) are not dropped prematurely.
     in_padded = (
         np.isfinite(trimmed_lons)
         & np.isfinite(trimmed_lats)
@@ -575,6 +576,8 @@ def prepare_swath_grid(
         & (trimmed_lats >= ymin - pad_lat)
         & (trimmed_lats <= ymax + pad_lat)
     )
+    if not np.any(in_padded):
+        return None
     rows, cols = np.where(in_padded)
     r0, r1 = int(rows.min()), int(rows.max()) + 1
     c0_rel, c1_rel = int(cols.min()), int(cols.max()) + 1
@@ -590,6 +593,7 @@ def prepare_swath_grid(
         area_def,
         radius_of_influence=radius_of_influence_m,
         neighbours=1,
+        reduce_data=(area_def.width > 1 and area_def.height > 1),
     )
 
     if not np.any(valid_out):
@@ -768,15 +772,41 @@ def download_file_atomic(
 # ---------------------------------------------------------------------------
 
 
+def build_output_config_hash(
+    bbox: Sequence[float],
+    area_def: AreaDefinition,
+    *,
+    edge_trim_fraction: float = 0.0,
+    mask_clouds: bool = False,
+    radius_of_influence_m: Optional[float] = None,
+) -> str:
+    """Return a stable short digest encoding AOI grid geometry and processing options."""
+    payload = {
+        "bbox": [round(float(v), 6) for v in bbox],
+        "extent": [round(float(v), 6) for v in area_def.area_extent],
+        "width": int(area_def.width),
+        "height": int(area_def.height),
+        "edge_trim_fraction": round(float(edge_trim_fraction), 6),
+        "mask_clouds": bool(mask_clouds),
+        "radius_of_influence_m": (
+            round(float(radius_of_influence_m), 3)
+            if radius_of_influence_m is not None
+            else None
+        ),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:10]
+
+
 def make_short_product_id(product_id: str) -> str:
     """Derive a concise, filesystem-safe identifier from a Sentinel-3 product/STAC ID.
 
     Preserves platform (S3A/S3B), orbit cycle/relative orbit, and optional frame
-    number when present so filenames remain readable and collision-free.
+    number alongside a 10-character SHA-256 digest of the full ``product_id`` so
+    distinct product types (WFR/WRR/LFR/LRR), timeliness (NRT/NTC), and baselines
+    never collide while keeping filenames compact.
     """
-    import hashlib
-
-    product_digest = hashlib.sha256(product_id.encode("utf-8")).hexdigest()
+    product_digest = hashlib.sha256(product_id.encode("utf-8")).hexdigest()[:10]
     cleaned = product_id.replace(".SEN3", "").strip()
     match = re.match(
         r"^(S3[AB])_OL_2_(?:WFR|WRR|LFR|LRR)_+\d{8}T\d{6}_\d{8}T\d{6}_(?:\d{8}T\d{6}_)?\d{4}_(\d{3})_(\d{3})(?:_(\d{4}))?",
