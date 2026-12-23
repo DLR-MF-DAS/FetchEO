@@ -319,6 +319,44 @@ def test_checksum_mismatch_quarantines_corrupt_download(tmp_path):
     assert not target.exists()
 
 
+def test_cache_key_invalidates_on_source_path_or_file_change(tmp_path):
+    nc_a = _write_raincell_fixture(tmp_path / "raincells_a.nc")
+    nc_b = _write_raincell_fixture(tmp_path / "raincells_b.nc")
+    output_dir = tmp_path / "output"
+    time_frame = (datetime.datetime(2018, 3, 17), datetime.datetime(2018, 3, 18))
+
+    dl_a = DIVERainCellDownloader(source_url_or_path=str(nc_a), variables=["arome_speed"])
+    dl_b = DIVERainCellDownloader(source_url_or_path=str(nc_b), variables=["arome_speed"])
+    key_a = dl_a._build_cache_key(["arome_speed"], nc_path=nc_a)
+    key_b = dl_b._build_cache_key(["arome_speed"], nc_path=nc_b)
+    assert key_a != key_b
+
+    first_reports = dl_a.fetch(
+        polygon=ENGLISH_CHANNEL_POLYGON,
+        time_frame=time_frame,
+        output_dir=output_dir,
+        show_progress=False,
+    )
+    assert len(first_reports) == 2
+    first_paths = {r.path for r in first_reports}
+
+    # Updating the source NetCDF mtime simulates replacing the local dataset in place
+    st = nc_a.stat()
+    os.utime(nc_a, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    key_a_updated = dl_a._build_cache_key(["arome_speed"], nc_path=nc_a)
+    assert key_a_updated != key_a
+
+    second_reports = dl_a.fetch(
+        polygon=ENGLISH_CHANNEL_POLYGON,
+        time_frame=time_frame,
+        output_dir=output_dir,
+        show_progress=False,
+    )
+    assert len(second_reports) == 2
+    assert all(not r.metadata.get("cached", False) for r in second_reports)
+    assert {r.path for r in second_reports}.isdisjoint(first_paths)
+
+
 def test_dive_raincell_zenodo_integration(tmp_path):
     """Download the 10.7 MB Zenodo record 24937453 NetCDF and export sample patches."""
     if os.environ.get("RUN_INTEGRATION") != "1":
