@@ -212,6 +212,58 @@ def test_era5_land_invalid_options_raise():
         ERA5LandDownloader(frequency="daily", daily_statistic="sum")
 
 
+@patch("fetcheo.downloaders.era5_land.cdsapi.Client")
+def test_era5_land_extract_multi_netcdf_zip(mock_client, tmp_path):
+    """Multi-variable CDS daily ZIP archives containing multiple .nc files must be merged."""
+    import zipfile
+
+    times = pd.to_datetime(["2024-08-26"])
+    lats = np.array([64.5, 64.0])
+    lons = np.array([-22.0, -21.5])
+    ds_t2m = xr.Dataset(
+        {"t2m": (("valid_time", "latitude", "longitude"), np.full((1, 2, 2), 283.0))},
+        coords={"valid_time": times, "latitude": lats, "longitude": lons},
+    )
+    ds_d2m = xr.Dataset(
+        {"d2m": (("valid_time", "latitude", "longitude"), np.full((1, 2, 2), 278.0))},
+        coords={"valid_time": times, "latitude": lats, "longitude": lons},
+    )
+    ds_swvl1 = xr.Dataset(
+        {"swvl1": (("valid_time", "latitude", "longitude"), np.full((1, 2, 2), 0.35))},
+        coords={"valid_time": times, "latitude": lats, "longitude": lons},
+    )
+
+    p1 = tmp_path / "t2m.nc"
+    p2 = tmp_path / "d2m.nc"
+    p3 = tmp_path / "swvl1.nc"
+    ds_t2m.to_netcdf(p1)
+    ds_d2m.to_netcdf(p2)
+    ds_swvl1.to_netcdf(p3)
+
+    zip_path = tmp_path / "cds_multi.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.write(p1, arcname="2m_temperature_0_daily-mean.nc")
+        zf.write(p2, arcname="2m_dewpoint_temperature_0_daily-mean.nc")
+        zf.write(p3, arcname="volumetric_soil_water_layer_1_0_daily-mean.nc")
+
+    dl = ERA5LandDownloader(
+        frequency="daily",
+        variables_dict={
+            "t2m": "2m_temperature",
+            "d2m": "2m_dewpoint_temperature",
+            "swvl1": "volumetric_soil_water_layer_1",
+        },
+    )
+    dl.cache_dir = tmp_path / "cache"
+    dl.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    merged_nc = dl._extract_zip_to_netcdf(zip_path, dl.cache_dir / "merged.nc")
+    assert merged_nc.exists()
+    with xr.open_dataset(merged_nc) as ds:
+        assert set(ds.data_vars) == {"t2m", "d2m", "swvl1"}
+        assert "time" in ds.dims
+
+
 def test_era5_land_integration(tmp_path):
     """
     Integration test for ERA5LandDownloader monthly mode: downloads 1 month from CDS.
