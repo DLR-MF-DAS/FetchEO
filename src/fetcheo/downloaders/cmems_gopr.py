@@ -43,6 +43,7 @@ class CMEMSGlobalOceanPhysicsReanalysisDownloader(BaseDownloader):
         "vsi": "northward_sea_ice_velocity",
         "zos": "sea_surface_height_above_geoid",
     }
+    _frequency: str = "daily"
 
     def __init__(
         self,
