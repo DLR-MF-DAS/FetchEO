@@ -5,6 +5,7 @@ tmp/
 *.duckdb*
 scratch*.py
 test_output/
+scripts/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

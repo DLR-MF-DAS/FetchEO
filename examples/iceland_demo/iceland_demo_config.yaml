@@ -1,0 +1,46 @@
+# Configuration for FetchEO IGARSS 2027 Iceland demonstration
+location_nickname: sw_south_iceland
+
+paths:
+  output_dir: data/iceland_demo
+  geojson: examples/iceland_demo/sw_south_iceland.geojson
+  db_path: data/iceland_demo/iceland_demo.duckdb
+  figures_dir: data/iceland_demo/figures
+
+time_frame:
+  start_date: "2024-08-26"
+  end_date: "2024-08-26"
+
+clear_cache: false
+
+downloaders:
+  sen2_aws:
+    enabled: true
+    kwargs:
+      data_type: l2a
+      bands:
+        - B4
+        - B3
+        - B2
+        - B8
+      target_resolution_m: 100.0
+      max_cloud_cover: null
+      max_workers: 4
+
+  era5_land:
+    enabled: true
+    kwargs:
+      frequency: daily
+      variables_dict:
+        t2m: 2m_temperature
+        d2m: 2m_dewpoint_temperature
+        swvl1: volumetric_soil_water_layer_1
+
+plotting:
+  mosaic_width: 1600
+  mosaic_height: 1300
+  rgb_clip_max: 2500.0
+  rgb_gamma: 0.58
+  false_color_clip_max: 3800.0
+  false_color_gamma: 0.65
+  dpi: 300
