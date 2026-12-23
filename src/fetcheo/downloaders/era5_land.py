@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Union
@@ -386,6 +387,56 @@ class ERA5LandDownloader(BaseDownloader):
             "area": area,
         }
 
+    def _extract_zip_to_netcdf(self, zip_path: Path, target: Path) -> Path:
+        """
+        Extract NetCDF file(s) from a CDS ZIP archive into `target`.
+
+        CDS daily statistics may split variables across multiple `.nc` files inside
+        a single ZIP archive; when multiple `.nc` files are present, merge them into
+        one cached NetCDF file so no requested variables are dropped.
+        """
+        with tempfile.TemporaryDirectory(dir=self.cache_dir) as extract_dir:
+            extract_root = Path(extract_dir)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                nc_members = [n for n in zf.namelist() if n.endswith(".nc")]
+                if not nc_members:
+                    raise RuntimeError("No NetCDF file found in ERA5-Land ZIP archive.")
+                extracted_paths = []
+                for idx, member in enumerate(nc_members):
+                    out_file = extract_root / f"part_{idx}.nc"
+                    with zf.open(member) as src, open(out_file, "wb") as dst:
+                        dst.write(src.read())
+                    extracted_paths.append(out_file)
+
+            if len(extracted_paths) == 1:
+                os.replace(extracted_paths[0], target)
+                return target
+
+            datasets = []
+            try:
+                for path in extracted_paths:
+                    with xr.open_dataset(path, engine=self.engine) as part_ds:
+                        part = part_ds.load()
+                    if "valid_time" in part.dims and self.time_key == "time":
+                        part = part.rename({"valid_time": "time"})
+                    drop_coords = [
+                        c for c in ("number", "expver")
+                        if c in part.coords and c not in part.dims
+                    ]
+                    if drop_coords:
+                        part = part.drop_vars(drop_coords)
+                    datasets.append(part)
+
+                merged = xr.merge(datasets, compat="override")
+                tmp_merged = target.with_suffix(".nc.tmp")
+                merged.to_netcdf(tmp_merged)
+                os.replace(tmp_merged, target)
+            finally:
+                for ds in datasets:
+                    ds.close()
+
+        return target
+
     def _ensure_downloaded(
         self,
         polygon: dict,
@@ -416,14 +467,10 @@ class ERA5LandDownloader(BaseDownloader):
         with open(tmp_path, "rb") as f:
             header = f.read(4)
         if header.startswith(b"PK\x03\x04"):
-            with zipfile.ZipFile(tmp_path, "r") as z:
-                nc_files = [n for n in z.namelist() if n.endswith(".nc")]
-                if not nc_files:
-                    raise RuntimeError("No NetCDF file found in ERA5-Land ZIP archive.")
-                z.extract(nc_files[0], self.cache_dir)
-                os.replace(self.cache_dir / nc_files[0], target)
-            tmp_path.unlink(missing_ok=True)
-            return target
+            try:
+                return self._extract_zip_to_netcdf(tmp_path, target)
+            finally:
+                tmp_path.unlink(missing_ok=True)
         if header.startswith(b"CDF") or header.startswith(b"\x89HDF"):
             os.replace(tmp_path, target)
             return target
