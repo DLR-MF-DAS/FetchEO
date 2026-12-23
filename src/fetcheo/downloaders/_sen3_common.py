@@ -774,6 +774,9 @@ def make_short_product_id(product_id: str) -> str:
     Preserves platform (S3A/S3B), orbit cycle/relative orbit, and optional frame
     number when present so filenames remain readable and collision-free.
     """
+    import hashlib
+
+    product_digest = hashlib.sha256(product_id.encode("utf-8")).hexdigest()
     cleaned = product_id.replace(".SEN3", "").strip()
     match = re.match(
         r"^(S3[AB])_OL_2_(?:WFR|WRR|LFR|LRR)_+\d{8}T\d{6}_\d{8}T\d{6}_(?:\d{8}T\d{6}_)?\d{4}_(\d{3})_(\d{3})(?:_(\d{4}))?",
@@ -782,6 +785,6 @@ def make_short_product_id(product_id: str) -> str:
     if match:
         platform, cycle, rel_orbit, frame = match.groups()
         suffix = f"_F{frame}" if frame else ""
-        return f"{platform}_C{cycle}_O{rel_orbit}{suffix}"
+        return f"{platform}_C{cycle}_O{rel_orbit}{suffix}_{product_digest}"
     safe = re.sub(r"[^A-Za-z0-9_-]+", "_", cleaned)
-    return safe[:48]
+    return f"{safe[:48]}_{product_digest}"
