@@ -1,0 +1,23 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "sw_south_iceland"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-23.0, 63.35],
+            [-17.8, 63.35],
+            [-17.8, 65.2],
+            [-23.0, 65.2],
+            [-23.0, 63.35]
+          ]
+        ]
+      }
+    }
+  ]
+}

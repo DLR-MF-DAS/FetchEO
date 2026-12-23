@@ -5,7 +5,7 @@ Reads AOI, date range, and downloader configuration from ``iceland_demo_config.y
 executes FetchEOLoader, and prints the resulting DuckDB catalog summary.
 
 Usage:
-    python scripts/iceland_demo.py [--config scripts/iceland_demo_config.yaml]
+    python examples/iceland_demo/iceland_demo.py [--config examples/iceland_demo/iceland_demo_config.yaml]
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "iceland_demo_config.yaml"
 
 

@@ -3,7 +3,7 @@ Visualize FetchEO's Iceland demonstration dataset by querying the DuckDB catalog
 and reading AOI/path/rendering settings from ``iceland_demo_config.yaml``.
 
 Usage:
-    uv run --with seaborn --with matplotlib python scripts/plot_iceland_demo.py
+    uv run --with seaborn --with matplotlib python examples/iceland_demo/plot_iceland_demo.py
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from rasterio.warp import Resampling, reproject
 import seaborn as sns
 import yaml
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "iceland_demo_config.yaml"
 
 
