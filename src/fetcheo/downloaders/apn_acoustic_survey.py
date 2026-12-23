@@ -65,7 +65,8 @@ class APNAcousticSurveyDownloader(BaseDownloader):
     REQUIRED_COLUMNS = ("datetime_UTC", "latitude_dd", "longitude_dd")
     DEPTH_COLUMNS = ("layer_depth_min_m", "layer_depth_max_m", "layer_depth_mean_m")
     SUPPORTED_AGGREGATIONS = ("mean", "median", "sum", "max", "min")
-    SUPPORTED_TEMPORAL_RESOLUTIONS = ("daily", "monthly", "all")
+    SUPPORTED_FREQUENCIES = ("daily", "monthly", "all")
+    _frequency: str = "daily"
 
     VARIABLE_METADATA = {
         "acoustic_biomass_m2nmi2": {
@@ -95,7 +96,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
         local_csv_path: Optional[Path | str] = None,
         variables: Optional[Sequence[str]] = None,
         resolution_deg: float = 0.01,
-        temporal_resolution: str = "daily",
+        frequency: str = "daily",
         aggregation: str = "mean",
         aggregate_echogram_regions: bool = True,
         linear_db_mean: bool = True,
@@ -113,7 +114,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
             resolution_deg: Output pixel size in degrees (EPSG:4326). Default is
                 `0.01` (~1.1 km in latitude); pass `1/12` (~0.0833) to match the
                 DIVE model grid.
-            temporal_resolution: How to group observations in time: `"daily"`
+            frequency: How to group observations in time: `"daily"`
                 (default), `"monthly"`, or `"all"` (single composite over the
                 requested time frame).
             aggregation: Aggregation applied across echograms (or raw rows if
@@ -142,10 +143,10 @@ class APNAcousticSurveyDownloader(BaseDownloader):
         super().__init__()
         if resolution_deg <= 0:
             raise ValueError("resolution_deg must be positive.")
-        if temporal_resolution not in self.SUPPORTED_TEMPORAL_RESOLUTIONS:
+        if frequency not in self.SUPPORTED_FREQUENCIES:
             raise ValueError(
-                f"Unsupported temporal_resolution '{temporal_resolution}'. "
-                f"Expected one of {self.SUPPORTED_TEMPORAL_RESOLUTIONS}."
+                f"Unsupported frequency '{frequency}'. "
+                f"Expected one of {self.SUPPORTED_FREQUENCIES}."
             )
         if aggregation not in self.SUPPORTED_AGGREGATIONS:
             raise ValueError(
@@ -158,7 +159,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
         if not self.variables:
             raise ValueError("At least one variable must be specified.")
         self.resolution_deg = float(resolution_deg)
-        self.temporal_resolution = temporal_resolution
+        self._frequency = frequency
         self.aggregation = aggregation
         self.aggregate_echogram_regions = bool(aggregate_echogram_regions)
         self.linear_db_mean = bool(linear_db_mean)
@@ -170,7 +171,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
 
     @property
     def frequency(self) -> str:
-        return self.temporal_resolution
+        return self._frequency
 
     @staticmethod
     def _to_utc_timestamp(dt: datetime.datetime) -> pd.Timestamp:
@@ -232,7 +233,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
             f"geometry={geometry.wkb_hex}",
             f"bbox={grid_bbox[0]:.8f},{grid_bbox[1]:.8f},{grid_bbox[2]:.8f},{grid_bbox[3]:.8f}",
             f"res={self.resolution_deg:.8f}",
-            f"temp={self.temporal_resolution}",
+            f"freq={self._frequency}",
             f"agg={self.aggregation}",
             f"echo={self.aggregate_echogram_regions}",
             f"lin_db={self.linear_db_mean}",
@@ -402,7 +403,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
         if df.empty:
             return []
 
-        if self.temporal_resolution == "daily":
+        if self._frequency == "daily":
             bucket_keys = df["datetime_UTC"].dt.strftime("%Y%m%d")
             buckets = []
             for date_str, group in df.groupby(bucket_keys, sort=True):
@@ -410,7 +411,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
                 buckets.append((acq_time, date_str, group))
             return buckets
 
-        if self.temporal_resolution == "monthly":
+        if self._frequency == "monthly":
             bucket_keys = df["datetime_UTC"].dt.strftime("%Y%m")
             buckets = []
             for ym_str, group in df.groupby(bucket_keys, sort=True):
@@ -418,7 +419,7 @@ class APNAcousticSurveyDownloader(BaseDownloader):
                 buckets.append((acq_time, ym_str, group))
             return buckets
 
-        # temporal_resolution == "all"
+        # frequency == "all"
         acq_time = self._to_utc_timestamp(start_dt).tz_convert(None).to_pydatetime()
         date_str = acq_time.strftime("%Y%m%d")
         return [(acq_time, date_str, df)]

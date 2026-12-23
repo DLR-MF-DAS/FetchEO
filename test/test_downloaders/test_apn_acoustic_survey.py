@@ -40,8 +40,8 @@ def _write_sample_csv(path, content=SAMPLE_CSV):
 def test_constructor_validation():
     with pytest.raises(ValueError, match="resolution_deg"):
         APNAcousticSurveyDownloader(resolution_deg=0)
-    with pytest.raises(ValueError, match="temporal_resolution"):
-        APNAcousticSurveyDownloader(temporal_resolution="hourly")
+    with pytest.raises(ValueError, match="frequency"):
+        APNAcousticSurveyDownloader(frequency="hourly")
     with pytest.raises(ValueError, match="aggregation"):
         APNAcousticSurveyDownloader(aggregation="mode")
     with pytest.raises(ValueError, match="At least one variable"):
@@ -59,7 +59,7 @@ def test_fetch_two_step_echogram_aggregation_nan_fill_and_depth_metadata(tmp_pat
     downloader = APNAcousticSurveyDownloader(
         local_csv_path=csv_path,
         resolution_deg=0.01,
-        temporal_resolution="daily",
+        frequency="daily",
     )
 
     assert downloader.frequency == "daily"
@@ -203,7 +203,7 @@ def test_raw_row_mode_arithmetic_db_zero_fill_and_all_flags(tmp_path: Path):
         assert data[0, 0] == 0.0
 
 
-def test_temporal_resolution_all_and_monthly(tmp_path: Path):
+def test_frequency_all_and_monthly(tmp_path: Path):
     csv_path = _write_sample_csv(tmp_path / "acoustics.csv")
     time_frame = (
         datetime.datetime(2024, 5, 1, 0, 0),
@@ -214,7 +214,7 @@ def test_temporal_resolution_all_and_monthly(tmp_path: Path):
         downloader = APNAcousticSurveyDownloader(
             local_csv_path=csv_path,
             variables=["acoustic_biomass_m2nmi2"],
-            temporal_resolution=mode,
+            frequency=mode,
         )
         reports = downloader.fetch(
             polygon=TEST_POLYGON,

@@ -43,6 +43,7 @@ class CMEMSGlobalOceanBiogeochemistryHindcastDownloader(BaseDownloader):
     }
     BGC_DAILY_VARIABLES = ("chl", "no3", "nppv", "o2", "po4", "si")
     BGC_MONTHLY_VARIABLES = tuple(BGC_VARIABLES)
+    _frequency: str = "daily"
 
     def __init__(
         self,

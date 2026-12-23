@@ -619,7 +619,7 @@ wheels = [
 
 [[package]]
 name = "fetcheo"
-version = "0.0.10"
+version = "0.0.11"
 source = { editable = "." }
 dependencies = [
     { name = "cdsapi" },
@@ -630,7 +630,6 @@ dependencies = [
     { name = "geopandas" },
     { name = "h5netcdf" },
     { name = "h5py" },
-    { name = "matplotlib" },
     { name = "netcdf4" },
     { name = "networkx" },
     { name = "numpy" },
@@ -644,8 +643,13 @@ dependencies = [
     { name = "requests" },
     { name = "rioxarray" },
     { name = "satpy" },
-    { name = "seaborn" },
     { name = "xarray" },
+]
+
+[package.optional-dependencies]
+examples = [
+    { name = "matplotlib" },
+    { name = "seaborn" },
 ]
 
 [package.metadata]
@@ -658,7 +662,7 @@ requires-dist = [
     { name = "geopandas" },
     { name = "h5netcdf" },
     { name = "h5py" },
-    { name = "matplotlib" },
+    { name = "matplotlib", marker = "extra == 'examples'" },
     { name = "netcdf4" },
     { name = "networkx" },
     { name = "numpy" },
@@ -672,9 +676,10 @@ requires-dist = [
     { name = "requests" },
     { name = "rioxarray" },
     { name = "satpy" },
-    { name = "seaborn" },
+    { name = "seaborn", marker = "extra == 'examples'" },
     { name = "xarray" },
 ]
+provides-extras = ["examples"]
 
 [[package]]
 name = "fonttools"

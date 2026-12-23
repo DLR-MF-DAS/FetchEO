@@ -1,6 +1,6 @@
 [project]
 name = "fetcheo"
-version = "0.0.10"
+version = "0.0.11"
 authors = [
   { name="Samuel Garske", email="samuel.garske@dlr.de" },
 ]
@@ -27,12 +27,8 @@ dependencies = [
     "cdsapi",
     "pydot",
     "pygraphviz",
-    "cdsapi",
     "networkx",
     "duckdb",
-    "matplotlib",
-    "seaborn",
-    "networkx",
     "pystac-client",
     "pyorbital",
     "satpy",
@@ -47,6 +43,12 @@ Issues = "https://github.com/DLR-MF-DAS/FetchEO/issues"
 
 [project.scripts]  
 fetcheo = "fetcheo.main:main"  
+
+[project.optional-dependencies]
+examples = [
+    "matplotlib",
+    "seaborn",
+]
 
 [build-system]
 requires = ["uv_build >= 0.11.7, <0.12.0"]
